@@ -1,5 +1,5 @@
 import { timingSafeEqual } from 'node:crypto';
-import { currentSalts, discoverSalts } from './lbv/csrf';
+import { currentSalts, readBundleSalts } from './lbv/csrf';
 import { CATEGORIES_PATH, parseCategoryTree } from './lbv/categories';
 import { LbvClient } from './lbv/client';
 import { BASE_URL } from './lbv/config';
@@ -49,7 +49,8 @@ export async function runCanary(client = new LbvClient()): Promise<CanaryReport>
     await run('CSRF salts', async () => {
       const inline = currentSalts(homepage);
       if (inline.source === 'page') return 'found inline in the homepage';
-      const found = await discoverSalts(homepage, BASE_URL + '/', (url) => client.http.getText(url));
+      // Read the bundles on every run, outside the login path's once-a-day gate.
+      const found = await readBundleSalts(homepage, BASE_URL + '/', (url) => client.http.readBundle(url));
       if (found) return 'found in a JS bundle';
       // Not fatal on its own: the built-in salts may still work. Reported so a
       // failed login can be traced to a changed bundle.

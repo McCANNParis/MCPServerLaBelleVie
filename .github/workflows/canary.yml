@@ -60,10 +60,20 @@ jobs:
           failed=$(jq -r '[.steps[]? | select(.ok == false) | "- **\(.step)**: \(.detail)"] | join("\n")' report.json 2>/dev/null || true)
           body=$(printf 'The daily site check failed (HTTP %s).\n\n%s\n\nRun: %s' "$CODE" "${failed:-No report: the endpoint did not answer.}" "$RUN_URL")
           gh api "repos/${GITHUB_REPOSITORY}/labels" -f name=canary -f color=d93f0b -f description="Daily site check" >/dev/null 2>&1 || true
-          issue=$(gh api "repos/${GITHUB_REPOSITORY}/issues?labels=canary&state=open&per_page=1" --jq '.[0].number // empty')
+          # A failed lookup must not look like "no open issue" (that would open a duplicate).
+          if ! issue=$(gh api "repos/${GITHUB_REPOSITORY}/issues?labels=canary&state=open&per_page=1" --jq '.[0].number // empty'); then
+            echo "::error::Could not look up the open canary issue; not opening another one."
+            exit 1
+          fi
           if [ -n "$issue" ]; then
-            gh api "repos/${GITHUB_REPOSITORY}/issues/${issue}/comments" -f body="$body" >/dev/null
+            if ! gh api "repos/${GITHUB_REPOSITORY}/issues/${issue}/comments" -f body="$body" >/dev/null; then
+              echo "::error::Could not comment on canary issue #${issue}."
+              exit 1
+            fi
             echo "Commented on #${issue}"
           else
-            gh api "repos/${GITHUB_REPOSITORY}/issues" -f title="Site canary failing" -f body="$body" -f 'labels[]=canary' --jq '"Opened #\(.number)"'
+            gh api "repos/${GITHUB_REPOSITORY}/issues" -f title="Site canary failing" -f body="$body" -f 'labels[]=canary' --jq '"Opened #\(.number)"' || {
+              echo "::error::Could not open a canary issue."
+              exit 1
+            }
           fi
