@@ -48,14 +48,17 @@ jobs:
         run: |
           set -euo pipefail
           auto_state() { gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}" --jq 'if .auto_merge == null then "off" else "on" end'; }
-          if [ "$OPTED_OUT" = "true" ]; then
+          turn_off() {
             for _ in 1 2 3; do
-              [ "$(auto_state)" = "off" ] && break
+              [ "$(auto_state)" = "off" ] && return 0
               gh pr merge --disable-auto "$PR_URL" || sleep 5
             done
             if [ "$(auto_state)" != "off" ]; then
               echo "::error::Could not turn auto-merge off for this PR; turn it off by hand."; exit 1
             fi
+          }
+          if [ "$OPTED_OUT" = "true" ]; then
+            turn_off
             echo "::notice::Labelled no-auto-merge; auto-merge is off and the PR waits for a person."
             exit 0
           fi
@@ -64,7 +67,9 @@ jobs:
             --jq '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context]' \
             2>/dev/null || echo '[]')
           if ! jq -e --arg c "$CI_CHECK" 'index($c) != null' <<<"$rules" >/dev/null; then
-            echo "::warning::dev does not require '${CI_CHECK}'; auto-merge not enabled."
+            # Also cancel a request an earlier run made, so nothing merges without a watcher.
+            turn_off
+            echo "::warning::Could not confirm dev requires '${CI_CHECK}'; auto-merge is off."
             echo "enabled=false" >> "$GITHUB_OUTPUT"; exit 0
           fi
           gh pr merge --auto --squash "$PR_URL"
