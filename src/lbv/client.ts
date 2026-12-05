@@ -116,7 +116,7 @@ export interface ListFavoritesResult {
   lists: FavoriteListWithProducts[];
   /** True when more lists exist than MAX_FAVORITE_LISTS_EXPANDED. */
   truncated: boolean;
-  /** The lists not expanded (beyond the cap): ids, names and product ids only. */
+  /** Lists beyond the cap, without their products, so their ids can be passed as listId. */
   unexpanded: FavoriteList[];
 }
 

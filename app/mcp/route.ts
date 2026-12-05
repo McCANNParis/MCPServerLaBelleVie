@@ -1,6 +1,6 @@
 import { createMcpHandler, withMcpAuth } from 'mcp-handler';
 import { verifyToken } from '../../src/auth';
-import { SERVER_INSTRUCTIONS, registerTools } from '../../src/tools';
+import { registerTools, SERVER_INSTRUCTIONS } from '../../src/tools';
 
 // Streamable-HTTP MCP endpoint, mounted at /mcp. mcp-handler v2 no longer routes
 // by transport segment — the handler serves whatever route it is mounted on, so
