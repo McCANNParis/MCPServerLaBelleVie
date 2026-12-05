@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   FileSessionStore,
+  SessionStoreConfigError,
   getSessionStore,
   sessionKeyFor,
   setSessionStore,
@@ -95,5 +96,45 @@ describe('sessionKeyFor', () => {
 
   it('separates distinct identities', () => {
     expect(sessionKeyFor('sub:a')).not.toBe(sessionKeyFor('sub:b'));
+  });
+});
+
+describe('versioned values and counters (in-memory store)', () => {
+  it('compareAndSet writes only at the expected version, and only if the key exists', async () => {
+    setSessionStore(null);
+    const store = getSessionStore();
+    expect(await store.compareAndSet('k', 0, { a: 1 }, 60)).toBe(false); // missing key
+    expect(await store.saveVersioned('k', { a: 1 }, 60)).toBe(1);
+    expect(await store.compareAndSet('k', 0, { a: 2 }, 60)).toBe(false); // stale version
+    expect(await store.compareAndSet('k', 1, { a: 3 }, 60)).toBe(true);
+    expect(await store.loadVersioned('k')).toEqual({ value: { a: 3 }, version: 2 });
+    await store.clear('k');
+    expect(await store.loadVersioned('k')).toEqual({ value: null, version: 0 });
+    setSessionStore(null);
+  });
+
+  it('incr counts atomically across parallel callers', async () => {
+    setSessionStore(null);
+    const store = getSessionStore();
+    const values = await Promise.all(Array.from({ length: 10 }, () => store.incr('c', 60)));
+    expect([...values].sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    setSessionStore(null);
+  });
+});
+
+describe('getSessionStore on Vercel without KV', () => {
+  it('refuses the file store with a clear configuration error', () => {
+    const saved = { VERCEL: process.env.VERCEL, VITEST: process.env.VITEST };
+    process.env.VERCEL = '1';
+    delete process.env.VITEST;
+    setSessionStore(null);
+    try {
+      expect(() => getSessionStore()).toThrow(SessionStoreConfigError);
+    } finally {
+      process.env.VITEST = saved.VITEST;
+      if (saved.VERCEL === undefined) delete process.env.VERCEL;
+      else process.env.VERCEL = saved.VERCEL;
+      setSessionStore(null);
+    }
   });
 });

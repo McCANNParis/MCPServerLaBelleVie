@@ -23,17 +23,41 @@ function connKey(identity: string): string {
 }
 
 export async function getConnection(identity: string): Promise<ConnectionRecord | null> {
-  const value = await getSessionStore().load(connKey(identity));
-  if (!value || typeof value !== 'object') return null;
-  return value as ConnectionRecord;
+  return (await getConnectionVersioned(identity)).record;
+}
+
+/**
+ * The connection with its version. Every save bumps the version, so a caller
+ * can later write back only if nothing changed meanwhile (saveConnectionIf).
+ * Records saved before versions existed read as version 0.
+ */
+export async function getConnectionVersioned(
+  identity: string,
+): Promise<{ record: ConnectionRecord | null; version: number }> {
+  const { value, version } = await getSessionStore().loadVersioned(connKey(identity));
+  if (!value || typeof value !== 'object') return { record: null, version };
+  return { record: value as ConnectionRecord, version };
 }
 
 export async function hasConnection(identity: string): Promise<boolean> {
   return (await getConnection(identity)) !== null;
 }
 
+/** Save a connection unconditionally (a new or replacing connect). */
 export async function saveConnection(identity: string, record: ConnectionRecord): Promise<void> {
-  await getSessionStore().save(connKey(identity), record, CONNECTION_TTL_SECONDS);
+  await getSessionStore().saveVersioned(connKey(identity), record, CONNECTION_TTL_SECONDS);
+}
+
+/**
+ * Save a connection only if it is still at `expectedVersion`: not deleted,
+ * replaced or updated by another call since it was read. Atomic in the store.
+ */
+export async function saveConnectionIf(
+  identity: string,
+  expectedVersion: number,
+  record: ConnectionRecord,
+): Promise<boolean> {
+  return getSessionStore().compareAndSet(connKey(identity), expectedVersion, record, CONNECTION_TTL_SECONDS);
 }
 
 /** Remove a stored connection; returns whether one existed. */

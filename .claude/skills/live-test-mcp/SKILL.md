@@ -16,7 +16,8 @@ export LBV_API_TOKEN=$(openssl rand -hex 32)   # throwaway token for this run on
 # (Next.js never overrides a variable already in the environment).
 KV_REST_API_URL= KV_REST_API_TOKEN= UPSTASH_REDIS_REST_URL= UPSTASH_REDIS_REST_TOKEN= \
   LBV_CRED_KEY=$(openssl rand -hex 32) npx next start -H 127.0.0.1 -p 3000 &
-curl -s localhost:3000/api/health      # must say sessionStore "memory" (meaning: not KV); stop if it says "kv"
+# The config details need the bearer token; without it /api/health only says "ok".
+curl -s -H "Authorization: Bearer $LBV_API_TOKEN" localhost:3000/api/health   # must say sessionStore "memory" (meaning: not KV); stop if it says "kv"
 ```
 
 Bind to `127.0.0.1` so nothing else on the network can reach the server with that token.

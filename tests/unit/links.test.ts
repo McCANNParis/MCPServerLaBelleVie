@@ -5,6 +5,7 @@ import {
   createLinkCode,
   getLinkRecord,
   recordFailedAttempt,
+  reserveAttempt,
 } from '../../src/links';
 import { setSessionStore } from '../../src/session';
 
@@ -91,19 +92,37 @@ describe('one-time connect links', () => {
       expect(await getLinkRecord(code)).toBeNull();
     });
 
-    it('re-saves a failed attempt with only the remaining TTL', async () => {
+    it('creates the attempt counter with only the remaining TTL', async () => {
       vi.useFakeTimers();
+      const saved = new Map<string, unknown>();
+      const incrTtls: number[] = [];
       const store = {
-        load: vi.fn(),
-        save: vi.fn(async (_key: string, _value: unknown, _ttlSeconds?: number) => {}),
+        load: vi.fn(async (key: string) => saved.get(key) ?? null),
+        save: vi.fn(async (key: string, value: unknown) => {
+          saved.set(key, value);
+        }),
         clear: vi.fn(async () => {}),
+        incr: vi.fn(async (_key: string, ttl: number) => {
+          incrTtls.push(ttl);
+          return incrTtls.length;
+        }),
+        loadVersioned: vi.fn(async () => ({ value: null, version: 0 })),
+        saveVersioned: vi.fn(async () => 1),
+        compareAndSet: vi.fn(async () => true),
       };
       setSessionStore(store);
       const { code } = await createLinkCode('sub:a');
-      store.load.mockResolvedValue(store.save.mock.calls[0]?.[1]);
       vi.advanceTimersByTime(4 * 60_000);
       await recordFailedAttempt(code);
-      expect(store.save.mock.calls[1]?.[2]).toBe(LINK_CODE_TTL_SECONDS - 4 * 60);
+      expect(incrTtls).toEqual([LINK_CODE_TTL_SECONDS - 4 * 60]);
     });
+  });
+
+  it('never lets more than the cap of attempts through, even in parallel', async () => {
+    const { code } = await createLinkCode('sub:a');
+    const results = await Promise.all(Array.from({ length: 20 }, () => reserveAttempt(code)));
+    const granted = results.filter((r) => r !== null);
+    expect(granted.sort((a, b) => a! - b!)).toEqual([1, 2, 3, 4, 5].slice(0, LINK_MAX_ATTEMPTS));
+    expect(await getLinkRecord(code)).toBeNull();
   });
 });
