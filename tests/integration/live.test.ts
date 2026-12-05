@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { descendantIdSet } from '../../src/lbv/categories';
 import { LbvClient } from '../../src/lbv/client';
 
@@ -18,8 +18,13 @@ const credentials = email && password ? { email, password } : undefined;
 /** Favorites lists created by these tests carry this prefix so leftovers can be swept. */
 const TEST_LIST_PREFIX = '__lbv_mcp_test_';
 
+/** Pause between cases: the site rate-limits bursts (429), and this suite should stay gentle. */
+const PAUSE_MS = 3_000;
+
 describe.skipIf(!LIVE)('live La Belle Vie API (read-only / self-reverting)', () => {
   const client = new LbvClient({ credentials });
+
+  beforeEach(() => new Promise<void>((resolve) => setTimeout(resolve, PAUSE_MS)));
 
   afterAll(async () => {
     // Sweep throwaway lists left behind by a run that died between add and delete.
