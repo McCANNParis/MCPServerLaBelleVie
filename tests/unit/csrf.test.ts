@@ -4,6 +4,7 @@ import {
   currentSalts,
   discoverSalts,
   findSalts,
+  readBundleSalts,
   resetCsrfSaltsForTests,
   scriptUrls,
 } from '../../src/lbv/csrf';
@@ -115,6 +116,65 @@ describe('discovery review fixes', () => {
     const http = new LbvHttp({ fetchImpl, credentials: { email: 'a@b.fr', password: 'pw' } });
     await http.login();
     expect(calls).toEqual(['GET /', 'POST /connexion', 'POST /connexion']);
+  });
+});
+
+describe('discovery review fixes, round 2', () => {
+  it('readBundleSalts reads the bundles even while discovery is gated', async () => {
+    await discoverSalts(PAGE, BASE + '/', async () => BUNDLE);
+    let reads = 0;
+    const found = await readBundleSalts(PAGE, BASE + '/', async () => {
+      reads++;
+      return BUNDLE;
+    });
+    expect(found).toMatchObject({ name: '_NEWnameSALT1', source: 'bundle' });
+    expect(reads).toBe(1);
+  });
+
+  it('retries with cached bundle salts even when the page has old inline salts', async () => {
+    const oldInline = '<script>var APP={USER:{csrfnamesalt:"_OLDnameSALT1",csrfvaluesalt:"_OLDvalueSALT2"}};</script>';
+    const calls: string[] = [];
+    let first = true;
+    const inner = siteWithNewSalts(calls);
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/') {
+        calls.push('GET /');
+        return new Response(PAGE + oldInline);
+      }
+      if (url.pathname === '/connexion' && first) {
+        first = false;
+        await discoverSalts(PAGE, BASE + '/', async () => BUNDLE);
+      }
+      return inner(input, init);
+    }) as typeof fetch;
+    const http = new LbvHttp({ fetchImpl, credentials: { email: 'a@b.fr', password: 'pw' } });
+    await http.login();
+    expect(calls).toEqual(['GET /', 'POST /connexion', 'POST /connexion']);
+  });
+
+  it('reads bundles without sending or storing session cookies', async () => {
+    const seen: Array<{ path: string; cookie: string | null }> = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      seen.push({ path: url.pathname, cookie: new Headers(init?.headers).get('cookie') });
+      if (url.pathname === '/') {
+        return new Response(PAGE, { headers: { 'set-cookie': 'PHPSESSID=first; Path=/' } });
+      }
+      if (url.pathname.endsWith('.js')) {
+        return new Response(BUNDLE, { headers: { 'set-cookie': 'PHPSESSID=other; Path=/' } });
+      }
+      const body = new URLSearchParams(String(init?.body));
+      const ok = body.get('csrfname') === 'tokName_NEWnameSALT1';
+      return new Response(ok ? '{}' : JSON.stringify({ error: 'Jeton CSRF invalide' }));
+    }) as typeof fetch;
+    const http = new LbvHttp({ fetchImpl, credentials: { email: 'a@b.fr', password: 'pw' } });
+    await http.login();
+    expect(seen.find((s) => s.path.endsWith('.js'))?.cookie).toBeNull();
+    expect(seen.filter((s) => s.path === '/connexion').map((s) => s.cookie)).toEqual([
+      'PHPSESSID=first',
+      'PHPSESSID=first',
+    ]);
   });
 });
 

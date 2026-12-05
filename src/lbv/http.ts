@@ -9,7 +9,7 @@ import {
   callBudgetMs,
   minRequestIntervalMs,
 } from './config';
-import { BUILT_IN_SALTS, type CsrfSalts, currentSalts, discoverSalts } from './csrf';
+import { BUILT_IN_SALTS, type CsrfSalts, cachedBundleSalts, currentSalts, discoverSalts } from './csrf';
 import {
   LbvApiError,
   LbvAuthError,
@@ -72,6 +72,8 @@ interface RequestOptions {
   xhr?: boolean;
   /** Internal: prevents infinite auto re-login loops. */
   _isRetry?: boolean;
+  /** When false, send no cookies and keep none from the answer (static files). */
+  cookies?: boolean;
 }
 
 const realSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -321,7 +323,7 @@ export class LbvHttp {
       headers.set('content-type', 'application/json; charset=UTF-8');
     }
 
-    let res = await this.send(method, url, path, headers, body);
+    let res = await this.send(method, url, path, headers, body, opts.cookies !== false);
 
     const isAuthEndpoint = path.includes('/connexion');
     // Logged-out JSON and page endpoints redirect to `/` rather than answering
@@ -363,10 +365,11 @@ export class LbvHttp {
     path: string,
     headers: Headers,
     body: string | undefined,
+    withCookies = true,
   ): Promise<Response> {
     const retries = method === 'GET' ? this.retryDelaysMs : [];
     for (let attempt = 0; ; attempt++) {
-      await this.applyCookies(url, headers);
+      if (withCookies) await this.applyCookies(url, headers);
       // Nothing may be awaited between pacing and the fetch, or the recorded
       // dispatch time drifts from the real one.
       await pace(url, this.minIntervalMs, this.sleep, this.effectiveDeadline(), () =>
@@ -395,7 +398,7 @@ export class LbvHttp {
         }
         throw err;
       }
-      await this.storeCookies(url, res);
+      if (withCookies) await this.storeCookies(url, res);
 
       if (await isCloudflareBlock(res)) throw new LbvBlockedError(res.status, path);
       if (res.status !== 429) {
@@ -492,13 +495,20 @@ export class LbvHttp {
       if (!(err instanceof LbvAuthError)) throw err;
       // The salts may have changed with a site redeploy: look for them in the
       // site's JS (at most once a day per process) and retry only if they differ.
-      // Bundle reads never start a login of their own (_isRetry).
-      const found = await discoverSalts(html, this.baseUrl + '/', (url) => this.getText(url, { _isRetry: true }));
-      // Another login in this process may have cached newer salts meanwhile.
-      const fresh = found ?? currentSalts(html);
-      if (fresh.name === salts.name && fresh.value === salts.value) throw err;
+      // Bundle reads never start a login of their own and never touch the
+      // session cookies this login depends on.
+      const found = await discoverSalts(html, this.baseUrl + '/', (url) => this.readBundle(url));
+      // Another login in this process may have cached newer salts meanwhile,
+      // even when this page carries (stale) inline ones.
+      const fresh = found ?? cachedBundleSalts();
+      if (!fresh || (fresh.name === salts.name && fresh.value === salts.value)) throw err;
       await this.postLogin(c, saltCsrf(tokens, fresh));
     }
+  }
+
+  /** GET a static script: no login on failure, no cookies sent or kept. */
+  readBundle(url: string): Promise<string> {
+    return this.getText(url, { _isRetry: true, cookies: false });
   }
 
   /** 2. POST the login form. Success = 2xx and no `error` in the JSON body. */

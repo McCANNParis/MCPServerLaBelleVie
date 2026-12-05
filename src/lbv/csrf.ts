@@ -79,6 +79,37 @@ export async function discoverSalts(
   if (now < nextDiscoveryAt) return null;
   // Claim the slot first so concurrent logins do not fetch the bundles too.
   nextDiscoveryAt = now + FAILED_DISCOVERY_RETRY_MS;
+  const { salts, failed } = await scanBundles(pageHtml, baseUrl, fetchText);
+  if (salts) discovered = { salts, at: now };
+  if (salts || !failed) nextDiscoveryAt = now + SALT_CACHE_MS;
+  return salts;
+}
+
+/**
+ * Read the page's bundles now, outside the login gate (the canary uses this so
+ * a changed bundle is seen the same day). Found salts refresh the cache.
+ */
+export async function readBundleSalts(
+  pageHtml: string,
+  baseUrl: string,
+  fetchText: (url: string) => Promise<string>,
+  now = Date.now(),
+): Promise<CsrfSalts | null> {
+  const { salts } = await scanBundles(pageHtml, baseUrl, fetchText);
+  if (salts) discovered = { salts, at: now };
+  return salts;
+}
+
+/** Salts from a recent bundle discovery, ignoring any salts inline in a page. */
+export function cachedBundleSalts(now = Date.now()): CsrfSalts | null {
+  return discovered && now - discovered.at < SALT_CACHE_MS ? discovered.salts : null;
+}
+
+async function scanBundles(
+  pageHtml: string,
+  baseUrl: string,
+  fetchText: (url: string) => Promise<string>,
+): Promise<{ salts: CsrfSalts | null; failed: boolean }> {
   let failed = false;
   for (const url of scriptUrls(pageHtml, baseUrl)) {
     let text: string;
@@ -90,14 +121,9 @@ export async function discoverSalts(
       continue;
     }
     const found = findSalts(text);
-    if (found) {
-      discovered = { salts: { ...found, source: 'bundle' }, at: now };
-      nextDiscoveryAt = now + SALT_CACHE_MS;
-      return discovered.salts;
-    }
+    if (found) return { salts: { ...found, source: 'bundle' }, failed };
   }
-  if (!failed) nextDiscoveryAt = now + SALT_CACHE_MS;
-  return null;
+  return { salts: null, failed };
 }
 
 /** Test seam: forget discovered salts and allow a new discovery. */

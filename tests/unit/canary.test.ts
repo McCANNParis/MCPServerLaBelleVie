@@ -4,7 +4,7 @@ import { GET } from '../../app/api/canary/route';
 import { runCanary } from '../../src/canary';
 import { LbvClient } from '../../src/lbv/client';
 import { resetCategoryTreeCache } from '../../src/lbv/categories';
-import { resetCsrfSaltsForTests } from '../../src/lbv/csrf';
+import { discoverSalts, resetCsrfSaltsForTests } from '../../src/lbv/csrf';
 
 const fixture = (name: string) => readFileSync(new URL(`../fixtures/${name}`, import.meta.url), 'utf8');
 const PAGE = '<input type="hidden" name="csrfname" value="n"><input type="hidden" name="csrfvalue" value="v">';
@@ -65,7 +65,9 @@ describe('runCanary review fixes', () => {
     (await runCanary(new LbvClient({ fetchImpl }))).steps.find((s) => s.step === step);
 
   it('fails the category step on a 503 even when a healthy tree is cached', async () => {
-    expect((await stepOk(fakeSite(), 'category tree'))?.ok).toBe(true);
+    // Warm the client's category cache, then break the endpoint.
+    const tree = await new LbvClient({ fetchImpl: fakeSite() }).getCategoryTree();
+    expect(tree.roots.length).toBeGreaterThan(2);
     const down = fakeSite({ '/api/categories': () => new Response('down', { status: 503 }) });
     expect((await stepOk(down, 'category tree'))?.ok).toBe(false);
   });
@@ -82,6 +84,24 @@ describe('runCanary review fixes', () => {
   it('checks postal coverage and fails when 75011 is not covered', async () => {
     const uncovered = fakeSite({ '/api/postal-code/75011/infos': () => new Response('{}') });
     expect((await stepOk(uncovered, 'postal coverage for 75011'))?.ok).toBe(false);
+  });
+
+  it('reads the bundles for the salt step even right after a discovery', async () => {
+    const page = PAGE + '<script src="/build/app.js"></script>';
+    const bundle = 'APP={USER:{csrfnamesalt:"_NEWnameSALT1",csrfvaluesalt:"_NEWvalueSALT2"}}';
+    // A login in this process just ran a discovery, so the login path is gated for a day.
+    await discoverSalts(page, 'https://www.labellevie.com/', async () => bundle);
+    let bundleReads = 0;
+    const site = fakeSite({
+      '/': () => new Response(page),
+      '/build/app.js': () => {
+        bundleReads++;
+        return new Response(bundle);
+      },
+    });
+    const step = await stepOk(site, 'CSRF salts');
+    expect(step?.detail).toBe('found in a JS bundle');
+    expect(bundleReads).toBe(1);
   });
 
   it('measures a step after it finishes', async () => {
