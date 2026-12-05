@@ -197,9 +197,11 @@ LBV_MCP_URL=http://localhost:3000/mcp LBV_API_TOKEN=dev-token lbv search "lait"
 Without KV, `connect_account` links are stored in gitignored `.lbv-dev-store.json` so the `/mcp`
 and `/connect` routes share state. Production **must** use Vercel KV / Upstash.
 
-Health check (no auth): `GET /api/health` reports liveness and whether the bearer token / OAuth /
+Health check: `GET /api/health` answers `{"status":"ok"}` to anyone. With a valid bearer token
+(`Authorization: Bearer $LBV_API_TOKEN`) it also reports whether the bearer token / OAuth /
 KV / `LBV_CRED_KEY` are configured, plus `connectReady` (KV **and** key present — the
-account-connect flow will work). It never returns secrets.
+account-connect flow will work). It never returns secrets. On Vercel without KV the server refuses to
+fall back to a local file and every tool returns a clear configuration error.
 
 ## Environment variables
 

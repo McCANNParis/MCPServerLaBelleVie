@@ -160,4 +160,47 @@ describe('/connect/[code] route', () => {
     );
     expect(replay.status).toBe(410);
   });
+
+  it('tries at most 5 passwords per link, even when 20 are submitted in parallel', async () => {
+    let logins = 0;
+    const base = fakeLbvFetch();
+    vi.stubGlobal('fetch', (async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).includes('/connexion')) logins += 1;
+      return base(input, init);
+    }) as typeof fetch);
+    const { code } = await createLinkCode('sub:a');
+    const statuses = await Promise.all(
+      Array.from({ length: 20 }, (_, i) =>
+        POST(
+          new Request(`http://localhost/connect/${code}`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/x-www-form-urlencoded', 'x-forwarded-for': `10.0.0.${i}` },
+            body: new URLSearchParams({ email: 'a@b.fr', password: 'wrong' }).toString(),
+          }),
+          ctx(code),
+        ).then((r) => r.status),
+      ),
+    );
+    expect(logins).toBeLessThanOrEqual(5);
+    expect(statuses.filter((s) => s === 401).length).toBeLessThanOrEqual(4);
+    expect(await getLinkRecord(code)).toBeNull();
+  });
+
+  it('answers 429 once one IP has posted more than 10 times in the window', async () => {
+    const statuses: number[] = [];
+    for (let i = 0; i < 11; i++) {
+      const { code } = await createLinkCode(`sub:${i}`);
+      const res = await POST(
+        new Request(`http://localhost/connect/${code}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/x-www-form-urlencoded', 'x-forwarded-for': '203.0.113.7' },
+          body: new URLSearchParams({ email: 'a@b.fr', password: 'wrong' }).toString(),
+        }),
+        ctx(code),
+      );
+      statuses.push(res.status);
+    }
+    expect(statuses.slice(0, 10).every((s) => s === 401)).toBe(true);
+    expect(statuses[10]).toBe(429);
+  });
 });

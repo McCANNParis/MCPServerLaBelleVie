@@ -1,5 +1,5 @@
 import { CookieJar } from 'tough-cookie';
-import { type ConnectionRecord, decryptCredentials, getConnection, saveConnection } from './connections';
+import { decryptCredentials, getConnectionVersioned, saveConnectionIf } from './connections';
 import { LbvClient } from './lbv/client';
 import { getSessionStore, sessionKeyFor } from './session';
 
@@ -15,36 +15,23 @@ function hydrateJar(serialized: unknown | null): CookieJar {
 }
 
 /**
- * Whether `current` is still the connection a call started with. A disconnect
- * deletes it and a reconnect replaces it with a new connectedAt and freshly
- * encrypted credentials, so either one makes this false.
- */
-function isSameConnection(started: ConnectionRecord, current: ConnectionRecord | null): current is ConnectionRecord {
-  return (
-    current !== null &&
-    current.connectedAt === started.connectedAt &&
-    current.lbvEmail === started.lbvEmail &&
-    JSON.stringify(current.creds) === JSON.stringify(started.creds)
-  );
-}
-
-/**
  * Run an operation against a session-backed LbvClient acting as `identity`.
  * With a connected account, the client gets the stored authenticated jar plus
  * decrypted credentials for transparent re-login; otherwise an anonymous
  * per-identity jar (guest cart). The jar is saved back after the call, so a
  * login performed on one invocation is reused by the next.
  *
- * The connection is re-read before that save: if it was disconnected or
- * replaced while the call ran, the save is skipped, so a slow call can never
- * restore deleted credentials or overwrite a newer connection.
+ * That save is a compare-and-set on the connection's version: if the
+ * connection was disconnected, replaced or saved by a parallel call while this
+ * one ran, nothing is written. So a slow call can never restore deleted
+ * credentials, overwrite a newer connection or roll back a newer cookie jar.
  */
 export async function withClient<T>(
   identity: string,
   fn: (client: LbvClient) => Promise<T>,
 ): Promise<T> {
   const store = getSessionStore();
-  const connection = await getConnection(identity);
+  const { record: connection, version } = await getConnectionVersioned(identity);
   const anonKey = sessionKeyFor(identity);
 
   const serialized = connection ? connection.jar : await store.load(anonKey);
@@ -60,10 +47,7 @@ export async function withClient<T>(
     try {
       const savedJar = client.http.serializeJar();
       if (connection) {
-        const current = await getConnection(identity);
-        if (isSameConnection(connection, current)) {
-          await saveConnection(identity, { ...current, jar: savedJar, lastUsedAt: Date.now() });
-        }
+        await saveConnectionIf(identity, version, { ...connection, jar: savedJar, lastUsedAt: Date.now() });
       } else {
         await store.save(anonKey, savedJar);
       }
