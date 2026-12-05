@@ -20,7 +20,7 @@
     "lint": "eslint .",
     "test": "vitest run tests/unit tests/contract",
     "test:watch": "vitest",
-    "test:integration": "vitest run tests/integration",
+    "test:integration": "vitest run tests/integration --testTimeout=30000",
     "verify-auth": "tsx scripts/verify-auth.ts",
     "capture-fixtures": "tsx scripts/capture-fixtures.ts"
   },

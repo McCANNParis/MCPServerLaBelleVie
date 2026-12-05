@@ -5,6 +5,16 @@ on:
     branches: [dev, main]
   pull_request:
     branches: [dev, main]
+  # Lets automation run CI where GITHUB_TOKEN events start none (pushes, PRs
+  # and retargets made with that token never start workflows; dispatches do).
+  # checkout_ref tests another ref, e.g. refs/pull/N/merge, while the result
+  # is reported on the dispatched branch's head commit.
+  workflow_dispatch:
+    inputs:
+      checkout_ref:
+        description: 'Ref to test instead of the dispatched branch (e.g. refs/pull/12/merge)'
+        required: false
+        default: ''
 
 # Cancel superseded runs on the same ref to save minutes.
 concurrency:
@@ -19,6 +29,8 @@ jobs:
       NEXT_TELEMETRY_DISABLED: '1'
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.checkout_ref }}
 
       - uses: actions/setup-node@v7
         with:
