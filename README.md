@@ -216,7 +216,7 @@ single-quote any value with `$`, a backtick, `\` or spaces, e.g. `LBV_PASSWORD='
 | `LBV_CRED_KEY` | AES-256-GCM key encrypting connected users' credentials at rest (`openssl rand -hex 32`). Rotating it forces everyone to reconnect. |
 | `LBV_API_TOKEN` | Bearer token checked by the server; also given to the agent / CLI |
 | `CANARY_SECRET` | Optional: bearer token for `/api/canary` (16+ characters); the endpoint answers 404 without it |
-| `LBV_API_TOKENS` | Optional named tokens, `alice:token1,bob:token2`: each name is its own caller with its own connected account; remove an entry to revoke one token |
+| `LBV_API_TOKENS` | Optional named tokens, `alice:token1,bob:token2`: each name is its own caller with its own connected account; remove an entry to revoke one token. A name is an identity: to rotate a token keep its name; for a new person use a new name, never a revoked one (it would inherit that cart and connected account), and wait 10 minutes after revoking before reusing anything so pending connect links expire |
 | `DESCOPE_PROJECT_ID` | Descope project id — enables the OAuth path (not a secret) |
 | `LBV_ALLOWED_EMAIL` | **The OAuth security boundary**: only a token with this email claim is accepted (fail-closed) |
 | `LBV_ALLOWED_SUBJECT` | Same boundary keyed on the Descope user id (`U…`) in `sub` — covers tokens without an email claim; either match suffices |
