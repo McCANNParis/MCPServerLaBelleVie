@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { descendantIdSet } from '../../src/lbv/categories';
 import { LbvClient } from '../../src/lbv/client';
 
@@ -18,8 +18,13 @@ const credentials = email && password ? { email, password } : undefined;
 /** Favorites lists created by these tests carry this prefix so leftovers can be swept. */
 const TEST_LIST_PREFIX = '__lbv_mcp_test_';
 
+/** Pause between cases: the site rate-limits bursts (429), and this suite should stay gentle. */
+const PAUSE_MS = 3_000;
+
 describe.skipIf(!LIVE)('live La Belle Vie API (read-only / self-reverting)', () => {
   const client = new LbvClient({ credentials });
+
+  beforeEach(() => new Promise<void>((resolve) => setTimeout(resolve, PAUSE_MS)));
 
   afterAll(async () => {
     // Sweep throwaway lists left behind by a run that died between add and delete.
@@ -31,7 +36,7 @@ describe.skipIf(!LIVE)('live La Belle Vie API (read-only / self-reverting)', () 
     } catch (err) {
       console.warn('favorites sweep skipped:', err instanceof Error ? err.message : err);
     }
-  });
+  }, 120_000); // one GET and a DELETE per leftover list, each paced and possibly retried
 
   it('exposes no order-placing / payment method (guardrail)', () => {
     const surface = client as unknown as Record<string, unknown>;
@@ -117,6 +122,11 @@ describe.skipIf(!LIVE)('live La Belle Vie API (read-only / self-reverting)', () 
     await client.removeFromCart(product.id, 1);
     const after = qtyOf((await client.getCart()).lines);
     expect(after).toBe(before);
+  }, 60_000);
+
+  it.skipIf(!credentials)('logs in and reads the profile of the configured account', async () => {
+    const profile = await client.getProfile();
+    expect(profile.email?.toLowerCase()).toBe(email?.toLowerCase());
   });
 
   it.skipIf(!credentials)(

@@ -1,0 +1,16 @@
+# yaml-language-server: $schema=https://www.coderabbit.ai/integrations/schema.v2.json
+# Review PRs into dev as well as main (CodeRabbit's default is the default
+# branch only). Patterns are anchored regexes.
+reviews:
+  auto_review:
+    enabled: true
+    base_branches:
+      - "^dev$"
+      - "^main$"
+    # Dependency bumps and the automatic dev -> main promotion are gated by CI
+    # and Socket Security instead; skipping them avoids a second review of
+    # changes that were already reviewed (or are lockfile-only). Comment
+    # "@coderabbitai review" on such a PR to review it anyway.
+    ignore_usernames:
+      - "dependabot[bot]"
+      - "github-actions[bot]"

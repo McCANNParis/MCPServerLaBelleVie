@@ -8,16 +8,16 @@ import { STATIC_TOKEN_IDENTITY } from '../../src/identity';
 import { setSessionStore } from '../../src/session';
 
 const { state } = vi.hoisted(() => ({
-  state: { mode: 'ok' as 'ok' | 'not-authenticated' },
+  state: { mode: 'ok' as 'ok' | 'not-authenticated' | 'rate-limited' },
 }));
 
 // Real connections/links/session modules run against the in-memory store; only
 // the LBV transport is replaced so no network is touched.
 vi.mock('../../src/runtime', async () => {
-  const { LbvNotAuthenticatedError } = await import('../../src/lbv/errors');
+  const { LbvNotAuthenticatedError, LbvRateLimitError } = await import('../../src/lbv/errors');
   const fakeClient = {
     listRecentOrders: async () => [],
-    listFavorites: async () => ({ lists: [], truncated: false }),
+    listFavorites: async () => ({ lists: [], truncated: false, unexpanded: [] }),
     getCart: async () => ({
       itemCount: 0,
       lines: [],
@@ -29,6 +29,7 @@ vi.mock('../../src/runtime', async () => {
   return {
     withClient: async (_identity: string, fn: (c: unknown) => Promise<unknown>) => {
       if (state.mode === 'not-authenticated') throw new LbvNotAuthenticatedError();
+      if (state.mode === 'rate-limited') throw new LbvRateLimitError('/api/panier');
       return fn(fakeClient);
     },
   };
@@ -58,7 +59,7 @@ function dummyRecord(): ConnectionRecord {
 
 async function connect(): Promise<Client> {
   const server = new McpServer(
-    { name: 'labellevie-mcp', version: '0.1.0' },
+    { name: 'labellevie-mcp', version: '0.2.0' },
     { capabilities: { tools: {} } },
   );
   registerTools(server);
@@ -123,6 +124,16 @@ describe('per-identity connection gate', () => {
     const res = await client.callTool({ name: 'list_recent_orders', arguments: {} });
     expect(res.isError).toBeFalsy();
     expect(textOf(res)).toMatch(NUDGE);
+  });
+
+  it('turns a rate limit into a short "wait, do not loop" error with no upstream HTML', async () => {
+    state.mode = 'rate-limited';
+    const client = await connect();
+    const res = await client.callTool({ name: 'view_cart', arguments: {} });
+    expect(res.isError).toBe(true);
+    const text = textOf(res);
+    expect(text).toMatch(/rate-limiting.*Wait about 30 seconds/);
+    expect(text).not.toContain('<');
   });
 
   it('list_favorites is gated the same way: nudge without a connection, nudge on a stale session', async () => {

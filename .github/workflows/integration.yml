@@ -2,9 +2,11 @@ name: Integration (live)
 
 # Live tests hit the real La Belle Vie API with account credentials, so they are
 # kept OFF the PR merge path (a flaky external API must never block a merge).
-# They run on demand only (workflow_dispatch) and need the LBV_EMAIL /
-# LBV_PASSWORD repo secrets. All calls are read-only or self-reverting and
-# NEVER touch the payment endpoint.
+# They run on demand only (workflow_dispatch). Without the LBV_EMAIL /
+# LBV_PASSWORD repo secrets only the guest cases run (catalog, categories,
+# coverage, slots, guest cart); the account cases (login, orders, favorites)
+# need them. All calls are read-only or self-reverting and NEVER touch the
+# payment endpoint.
 on:
   workflow_dispatch:
 
@@ -33,11 +35,10 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Guard — credentials must be configured
+      - name: Note when account cases will be skipped
         run: |
           if [ -z "$LBV_EMAIL" ] || [ -z "$LBV_PASSWORD" ]; then
-            echo "::error::LBV_EMAIL / LBV_PASSWORD repo secrets are not set."
-            exit 1
+            echo "::warning::LBV_EMAIL / LBV_PASSWORD repo secrets are not set: running the guest cases only."
           fi
 
       - name: Live integration tests

@@ -20,31 +20,31 @@
     "lint": "eslint .",
     "test": "vitest run tests/unit tests/contract",
     "test:watch": "vitest",
-    "test:integration": "vitest run tests/integration",
+    "test:integration": "vitest run tests/integration --testTimeout=30000",
     "verify-auth": "tsx scripts/verify-auth.ts",
     "capture-fixtures": "tsx scripts/capture-fixtures.ts"
   },
   "dependencies": {
-    "@descope/node-sdk": "^2.14.0",
-    "@modelcontextprotocol/client": "^2.0.0",
-    "@modelcontextprotocol/server": "^2.0.0",
-    "@upstash/redis": "^1.38.0",
-    "mcp-handler": "^2.1.0",
-    "next": "^16.3.0",
-    "react": "^19.0.0",
-    "react-dom": "^19.0.0",
+    "@descope/node-sdk": "^2.22.0",
+    "@modelcontextprotocol/client": "^2.4.0",
+    "@modelcontextprotocol/server": "^2.4.0",
+    "@upstash/redis": "^1.41.1",
+    "mcp-handler": "^2.5.0",
+    "next": "^16.5.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "tough-cookie": "^5.1.2",
-    "zod": "^4.4.3"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.0",
-    "@types/node": "^24.13.3",
-    "@types/react": "^19.0.0",
-    "eslint": "^9.39.0",
-    "globals": "^15.14.0",
-    "tsx": "^4.19.0",
-    "typescript": "^5.9.0",
-    "typescript-eslint": "^8.66.0",
+    "@types/node": "^24.19.4",
+    "@types/react": "^19.3.3",
+    "eslint": "^9.39.5",
+    "globals": "^15.15.0",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.74.0",
     "vitest": "^3.2.7"
   }
 }

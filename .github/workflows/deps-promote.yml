@@ -1,8 +1,31 @@
-# After a Dependabot PR merges into `dev`, open (or reuse) a PR to `main` and
-# enable auto-merge behind the same required CI check.
-name: Promote Dependabot merges to main
+# Promote dev -> main once dependency updates have landed on dev.
+#
+# Runs daily (Dependabot opens its PRs on Monday morning, Paris time), on
+# demand, and when a person merges a Dependabot PR into dev. Each run:
+#
+#   1. Keeps dev and main on one history: when main has commits dev lacks,
+#      dev is fast-forwarded to main (or, if both moved, a main -> dev sync PR
+#      is opened and merged when green and conflict-free).
+#   2. Opens (or reuses) the dev -> main PR.
+#   3. Merges it with a merge commit only when ALL of these hold:
+#        - every commit it brings is from Dependabot, apart from this
+#          workflow's own sync merges (feature work on dev, including a
+#          person's merge commit, is never released automatically),
+#        - the required CI check is green on dev's head,
+#        - every Socket Security check on it concluded "success",
+#        - GitHub reports it mergeable (no conflicts).
+#   4. Fast-forwards dev to the new main, so main's "up to date" rule holds
+#      for the next promotion.
+#
+# Pushes and PRs made with GITHUB_TOKEN never start workflows, so CI is
+# started with a workflow_dispatch (which the token may do) whenever a commit
+# this workflow moved has no CI result yet.
+name: Promote dev to main
 
 on:
+  schedule:
+    - cron: '30 7 * * *'
+  workflow_dispatch:
   pull_request:
     types: [closed]
     branches: [dev]
@@ -10,28 +33,162 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  actions: write
+  checks: read
+
+concurrency:
+  group: promote-dev-to-main
+  cancel-in-progress: false
 
 jobs:
   promote:
-    name: Open or reuse dev → main
+    name: Promote dev to main
     if: >-
-      github.event.pull_request.merged &&
-      github.event.pull_request.user.login == 'dependabot[bot]' &&
-      github.repository == 'McCANNParis/MCPServerLaBelleVie'
+      github.repository == 'McCANNParis/MCPServerLaBelleVie' &&
+      (github.event_name != 'pull_request' ||
+       (github.event.pull_request.merged && github.event.pull_request.user.login == 'dependabot[bot]'))
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      CI_CHECK: 'Lint · Typecheck · Test · Build'
     steps:
-      - name: Create or reuse promotion PR
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Promote
         run: |
-          set -uo pipefail
-          existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --head dev --state open --json number --jq '.[0].number // empty')
-          if [ -n "$existing" ]; then
-            echo "Reusing open promotion PR #$existing"
-            gh pr merge --repo "$GITHUB_REPOSITORY" --auto --squash "$existing" || true
+          set -euo pipefail
+          R="$GITHUB_REPOSITORY"
+          OWNER="${R%%/*}"
+
+          sha_of() { gh api "repos/$R/branches/$1" --jq '.commit.sha'; }
+          compare() { gh api "repos/$R/compare/main...dev" --jq '.status'; }
+
+          # Latest CI check on a commit: success | failure | pending | none
+          ci_state() {
+            gh api -X GET "repos/$R/commits/$1/check-runs" -f check_name="$CI_CHECK" \
+              --jq 'if .total_count == 0 then "none"
+                    else (.check_runs | sort_by(.started_at) | last |
+                          if .status != "completed" then "pending"
+                          elif .conclusion == "success" then "success" else "failure" end) end'
+          }
+
+          # ensure_ci <sha> <branch>: wait for a green CI check on sha, starting CI if none ran.
+          ensure_ci() {
+            local sha=$1 ref=$2 state
+            for _ in $(seq 1 60); do
+              state=$(ci_state "$sha")
+              case "$state" in
+                success) return 0 ;;
+                failure) echo "::warning::CI failed on ${sha::7} ($ref)."; return 1 ;;
+                none)
+                  if [ "$(sha_of "$ref")" != "$sha" ]; then echo "::warning::$ref moved; stopping."; return 1; fi
+                  echo "No CI on ${sha::7}; dispatching CI on $ref."
+                  gh workflow run ci.yml --ref "$ref" || { echo "::warning::Could not start CI on $ref."; return 1; }
+                  sleep 30 ;;
+                *) sleep 20 ;;
+              esac
+            done
+            echo "::warning::Timed out waiting for CI on ${sha::7}."; return 1
+          }
+
+          # fast_forward_dev <sha>: move dev to a descendant commit that passed CI.
+          fast_forward_dev() {
+            ensure_ci "$1" main || return 1
+            gh api -X PATCH "repos/$R/git/refs/heads/dev" -f sha="$1" -F force=false --jq '.object.sha' >/dev/null
+            echo "Fast-forwarded dev to ${1::7}."
+          }
+
+          wait_mergeable() {
+            local m
+            for _ in $(seq 1 20); do
+              m=$(gh api "repos/$R/pulls/$1" --jq '.mergeable')
+              [ "$m" != "null" ] && { echo "$m"; return 0; }
+              sleep 10
+            done
+            echo "null"
+          }
+
+          # Socket Security reviews dependency changes on PRs. Its Pull Request Alerts check
+          # must be present, and every Socket Security check must pass.
+          socket_ok() {
+            local sha=$1 out
+            for _ in $(seq 1 30); do
+              out=$(gh api -X GET "repos/$R/commits/$sha/check-runs" -f per_page=100 \
+                --jq '[.check_runs[] | select(.name | startswith("Socket Security"))] |
+                      if any(.name == "Socket Security: Pull Request Alerts") | not then "none"
+                      elif any(.status != "completed") then "pending"
+                      elif all(.conclusion == "success") then "success"
+                      else "failure" end')
+              case "$out" in
+                success) return 0 ;;
+                failure) echo "::warning::A Socket Security check failed on ${sha::7}."; return 1 ;;
+                *) sleep 20 ;;
+              esac
+            done
+            echo "::warning::No completed Socket Security result on ${sha::7}."; return 1
+          }
+
+          open_pr() { # open_pr <head> <base> <title> <body> -> number (reuses an open one)
+            local n
+            n=$(gh api -X GET "repos/$R/pulls" -f state=open -f head="$OWNER:$1" -f base="$2" --jq '.[0].number // empty')
+            if [ -z "$n" ]; then
+              n=$(gh api "repos/$R/pulls" -f head="$1" -f base="$2" -f title="$3" -f body="$4" --jq '.number')
+              echo "Opened PR #$n ($1 -> $2)." >&2
+            fi
+            echo "$n"
+          }
+
+          status=$(compare)
+          echo "dev vs main: $status"
+
+          if [ "$status" = "behind" ]; then
+            fast_forward_dev "$(sha_of main)" || true
             exit 0
           fi
-          url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head dev \
-            --title "chore(deps): promote Dependabot merges to main" \
-            --body "Dependabot updates landed on \`dev\` and CI was green. This promotion PR auto-merges when the required CI check on \`main\` is green.")
-          gh pr merge --repo "$GITHUB_REPOSITORY" --auto --squash "$url"
+
+          if [ "$status" = "diverged" ]; then
+            n=$(open_pr main dev "chore: sync main into dev" \
+              "main has commits that dev lacks. Merging them keeps one history, so the dev → main promotion can stay up to date with main.")
+            main_sha=$(sha_of main)
+            ensure_ci "$main_sha" main || exit 0
+            if [ "$(wait_mergeable "$n")" != "true" ]; then
+              echo "::warning::Sync PR #$n has conflicts; a person needs to resolve them."; exit 0
+            fi
+            # Pinned: if main moved after CI, GitHub refuses (409) and the next run retries.
+            gh api -X PUT "repos/$R/pulls/$n/merge" -f merge_method=merge -f sha="$main_sha" --jq '.message' || exit 0
+            status=$(compare)
+          fi
+
+          [ "$status" = "ahead" ] || { echo "Nothing to promote."; exit 0; }
+
+          dev_sha=$(sha_of dev)
+          # Test dev's head now, even when the PR is left for review below: a sync merge made
+          # with GITHUB_TOKEN starts no CI by itself.
+          ensure_ci "$dev_sha" dev || exit 0
+          pr=$(open_pr dev main "chore(deps): promote dev to main" \
+            "Opened by the *Promote dev to main* workflow. It merges this PR by itself only when every commit is from Dependabot, CI and Socket Security are green and there are no conflicts; otherwise it waits for a person.")
+
+          # Only Dependabot's own commits, plus the merge commits this workflow makes
+          # (github-actions[bot], two parents), may be released without a person.
+          total=$(gh api "repos/$R/compare/main...dev" --jq '.total_commits')
+          if [ "$total" -gt 250 ]; then
+            echo "::notice::dev is $total commits ahead of main (more than one compare page); PR #$pr is left for review."
+            exit 0
+          fi
+          people=$(gh api "repos/$R/compare/main...dev" \
+            --jq '[.commits[] | select(
+                     ((.author.login // "") == "dependabot[bot]" and (.parents | length) == 1)
+                     or ((.author.login // "") == "github-actions[bot]" and (.parents | length) > 1)
+                   | not)] | length')
+          if [ "$people" -gt 0 ]; then
+            echo "::notice::dev carries $people commit(s) from people; PR #$pr is left for review."
+            exit 0
+          fi
+
+          socket_ok "$dev_sha" || exit 0
+          if [ "$(wait_mergeable "$pr")" != "true" ]; then
+            echo "::warning::PR #$pr is not mergeable; a person needs to look."; exit 0
+          fi
+
+          gh api -X PUT "repos/$R/pulls/$pr/merge" -f merge_method=merge -f sha="$dev_sha" --jq '.message'
+          fast_forward_dev "$(sha_of main)" || true
