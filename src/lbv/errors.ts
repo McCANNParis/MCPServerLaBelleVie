@@ -46,10 +46,6 @@ export function extractApiError(body: unknown): string | undefined {
 }
 
 function describeBody(body: unknown): string {
-  // Error pages from the site's nginx/CDN are HTML: report their <title>, not the markup.
-  if (typeof body === 'string' && /<html[\s>]/i.test(body)) {
-    return /<title>([^<]*)<\/title>/i.exec(body)?.[1]?.trim() || 'HTML error page';
-  }
   const msg = extractApiError(body);
   if (msg) return msg;
   try {

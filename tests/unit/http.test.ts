@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { CSRF_NAME_SALT, CSRF_VALUE_SALT } from '../../src/lbv/config';
 import { LbvApiError, LbvAuthError, LbvNotAuthenticatedError } from '../../src/lbv/errors';
-import { LbvHttp, parseCsrf, rateLimitDelayMs, saltCsrf } from '../../src/lbv/http';
+import { LbvHttp, parseCsrf, saltCsrf } from '../../src/lbv/http';
 
 /** Minimal login form as rendered on the homepage, exercising both attribute orders. */
 function loginHtml(): string {
@@ -272,57 +272,5 @@ describe('ensureLoggedIn', () => {
     });
     await http.ensureLoggedIn();
     expect(calls).toHaveLength(0);
-  });
-});
-
-describe('rate limiting (429)', () => {
-  const page429 =
-    '<html>\r\n<head><title>429 Too Many Requests</title></head>\r\n<body><center><h1>429 Too Many Requests</h1></center></body>\r\n</html>';
-
-  function fetchAnswering(statuses: number[], headers: Record<string, string> = {}) {
-    const seen: number[] = [];
-    const impl = async (): Promise<Response> => {
-      const status = statuses[Math.min(seen.length, statuses.length - 1)];
-      seen.push(status);
-      return status === 429
-        ? new Response(page429, { status, headers })
-        : new Response('{"ok":true}', { status, headers: { 'content-type': 'application/json' } });
-    };
-    return { impl: impl as unknown as typeof fetch, seen };
-  }
-
-  it('retries a 429 with backoff and returns the later success', async () => {
-    const { impl, seen } = fetchAnswering([429, 429, 200]);
-    const delays: number[] = [];
-    const http = new LbvHttp({ fetchImpl: impl, baseUrl: 'https://lbv.test', sleepImpl: async (ms) => void delays.push(ms) });
-    await expect(http.getJson('/api/panier')).resolves.toEqual({ ok: true });
-    expect(seen).toEqual([429, 429, 200]);
-    expect(delays).toEqual([1000, 2000]);
-  });
-
-  it('honours Retry-After, capped at 5 s', async () => {
-    const { impl } = fetchAnswering([429, 200], { 'retry-after': '120' });
-    const delays: number[] = [];
-    const http = new LbvHttp({ fetchImpl: impl, baseUrl: 'https://lbv.test', sleepImpl: async (ms) => void delays.push(ms) });
-    await http.getJson('/api/panier');
-    expect(delays).toEqual([5000]);
-  });
-
-  it('reads Retry-After as an HTTP-date too', () => {
-    const now = Date.parse('Sat, 05 Dec 2026 10:00:00 GMT');
-    const at = (v: string) => new Response('', { status: 429, headers: { 'retry-after': v } });
-    expect(rateLimitDelayMs(at('Sat, 05 Dec 2026 10:00:03 GMT'), 0, now)).toBe(3000);
-    expect(rateLimitDelayMs(at('Sat, 05 Dec 2026 09:59:00 GMT'), 0, now)).toBe(0);
-    expect(rateLimitDelayMs(at('Sat, 05 Dec 2026 11:00:00 GMT'), 0, now)).toBe(5000);
-    expect(rateLimitDelayMs(at('soon'), 1, now)).toBe(2000);
-  });
-
-  it('gives up after the retries with a short error that names the page title, not its HTML', async () => {
-    const { impl, seen } = fetchAnswering([429]);
-    const http = new LbvHttp({ fetchImpl: impl, baseUrl: 'https://lbv.test', sleepImpl: async () => {} });
-    const err = await http.getJson('/api/postal-code/75011/infos').catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(LbvApiError);
-    expect(seen).toHaveLength(3);
-    expect((err as Error).message).toBe('La Belle Vie API 429 on /api/postal-code/75011/infos: 429 Too Many Requests');
   });
 });

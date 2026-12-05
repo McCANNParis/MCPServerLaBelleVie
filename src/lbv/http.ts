@@ -27,29 +27,6 @@ export interface LbvHttpOptions {
   assumeLoggedIn?: boolean;
   /** Override the base site URL (tests). */
   baseUrl?: string;
-  /** Injectable delay, for tests. Defaults to setTimeout. */
-  sleepImpl?: (ms: number) => Promise<void>;
-}
-
-/** How many times a 429 (rate limited) answer is retried before it is returned. */
-export const RATE_LIMIT_RETRIES = 2;
-/** Longest wait honoured from a Retry-After header, so a tool call stays well under its time limit. */
-const MAX_RETRY_DELAY_MS = 5_000;
-
-/**
- * Delay before retry `attempt` (0-based): Retry-After when given, as seconds or an
- * HTTP-date (capped at 5 s), else 1 s, 2 s.
- */
-export function rateLimitDelayMs(res: Response, attempt: number, now = Date.now()): number {
-  const header = res.headers.get('retry-after')?.trim() ?? '';
-  let ms = 1000 * 2 ** attempt;
-  if (/^\d+$/.test(header)) {
-    ms = Number(header) * 1000;
-  } else if (header) {
-    const at = Date.parse(header);
-    if (Number.isFinite(at)) ms = Math.max(0, at - now);
-  }
-  return Math.min(ms, MAX_RETRY_DELAY_MS);
 }
 
 interface RequestOptions {
@@ -63,8 +40,6 @@ interface RequestOptions {
   xhr?: boolean;
   /** Internal: prevents infinite auto re-login loops. */
   _isRetry?: boolean;
-  /** Internal: how many 429 retries this request has already made. */
-  _rateLimitAttempt?: number;
 }
 
 /** A 3xx is how this site answers a logged-out request on most endpoints. */
@@ -106,7 +81,6 @@ export class LbvHttp {
   readonly jar: CookieJar;
   private readonly fetchImpl: typeof fetch;
   private readonly baseUrl: string;
-  private readonly sleep: (ms: number) => Promise<void>;
   private credentials?: Credentials;
   private loggedIn = false;
 
@@ -114,7 +88,6 @@ export class LbvHttp {
     this.jar = opts.jar ?? new CookieJar();
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.baseUrl = opts.baseUrl ?? BASE_URL;
-    this.sleep = opts.sleepImpl ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.credentials = opts.credentials;
     this.loggedIn = opts.assumeLoggedIn ?? false;
   }
@@ -181,15 +154,6 @@ export class LbvHttp {
     await this.applyCookies(url, headers);
     const res = await this.fetchImpl(url, { method, headers, body, redirect: 'manual' });
     await this.storeCookies(url, res);
-
-    // The site rate-limits bursts with 429. Back off and retry a couple of
-    // times (honouring Retry-After) instead of failing the whole tool call.
-    const attempt = opts._rateLimitAttempt ?? 0;
-    if (res.status === 429 && attempt < RATE_LIMIT_RETRIES) {
-      await res.body?.cancel().catch(() => {});
-      await this.sleep(rateLimitDelayMs(res, attempt));
-      return this.request(method, path, { ...opts, _rateLimitAttempt: attempt + 1 });
-    }
 
     const isAuthEndpoint = path.includes('/connexion');
     // Logged-out JSON and page endpoints redirect to `/` rather than answering
