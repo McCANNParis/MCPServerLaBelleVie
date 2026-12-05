@@ -58,7 +58,7 @@ function dummyRecord(): ConnectionRecord {
 
 async function connect(): Promise<Client> {
   const server = new McpServer(
-    { name: 'labellevie-mcp', version: '0.1.0' },
+    { name: 'labellevie-mcp', version: '0.2.0' },
     { capabilities: { tools: {} } },
   );
   registerTools(server);

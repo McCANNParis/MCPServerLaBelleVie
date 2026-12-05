@@ -11,7 +11,7 @@ const handler = createMcpHandler(
     registerTools(server);
   },
   {
-    serverInfo: { name: 'labellevie-mcp', version: '0.1.0' },
+    serverInfo: { name: 'labellevie-mcp', version: '0.2.0' },
     capabilities: { tools: {} },
     verboseLogs: process.env.NODE_ENV === 'development',
   },
