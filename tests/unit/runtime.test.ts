@@ -82,4 +82,31 @@ describe('withClient session write-back', () => {
     ).rejects.toThrow('upstream failure');
     expect(await getConnection(ID)).toBeNull();
   });
+
+  it('never rolls back a newer cookie jar when two calls overlap', async () => {
+    await saveConnection(ID, record(1000));
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((r) => (releaseSlow = r));
+    const slow = withClient(ID, async (c) => {
+      await c.http.jar.setCookie('who=slow', 'https://www.labellevie.com/');
+      await slowGate;
+    });
+    await withClient(ID, async (c) => {
+      await c.http.jar.setCookie('who=fast', 'https://www.labellevie.com/');
+    });
+    releaseSlow();
+    await slow;
+    const jar = JSON.stringify((await getConnection(ID))?.jar);
+    expect(jar).toContain('fast');
+    expect(jar).not.toContain('slow');
+  });
+
+  it('still refreshes a connection saved before versions existed', async () => {
+    // A record written by the old code: plain save, no version counter.
+    const { getSessionStore } = await import('../../src/session');
+    const { hashIdentity } = await import('../../src/identity');
+    await getSessionStore().save(`lbv:conn:${hashIdentity(ID)}`, record(1000));
+    await withClient(ID, async () => 'ok');
+    expect((await getConnection(ID))?.lastUsedAt).toBeGreaterThan(1000);
+  });
 });

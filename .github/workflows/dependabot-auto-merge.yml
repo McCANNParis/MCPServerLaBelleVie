@@ -42,7 +42,7 @@ jobs:
     steps:
       - name: Dependabot metadata
         id: metadata
-        uses: dependabot/fetch-metadata@v2.4.0
+        uses: dependabot/fetch-metadata@v3.1.0
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -87,9 +87,13 @@ jobs:
           # PR's merge ref (the head merged into dev). Its result lands on the head commit, where
           # the earlier run against the old base can still satisfy the required check, so wait
           # for the dispatched run itself to succeed before enabling auto-merge.
-          for _ in $(seq 1 10); do
+          # Right after a base change GitHub can still report the old (or a stale false)
+          # mergeability, so keep asking for a minute before calling it a conflict.
+          m=null
+          for _ in $(seq 1 12); do
+            sleep 5
             m=$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}" --jq '.mergeable')
-            [ "$m" != "null" ] && break; sleep 6
+            [ "$m" = "true" ] && break
           done
           if [ "$m" != "true" ]; then
             echo "::warning::PR does not merge cleanly into dev; leaving it for Dependabot to rebase or a person."
@@ -149,6 +153,29 @@ jobs:
           steps.classify.outputs.eligible == 'true' &&
           env.RETEST_FAILED != '1'
         run: gh pr merge --auto --squash "$PR_URL"
+
+      # A merge done by auto-merge enabled with GITHUB_TOKEN starts no workflows, so
+      # the promotion's own "PR merged into dev" trigger never fires. Wait for the merge
+      # and start the promotion here instead.
+      - name: Start the promotion once merged
+        if: >-
+          steps.protection.outputs.protected == 'true' &&
+          steps.classify.outputs.eligible == 'true' &&
+          env.RETEST_FAILED != '1'
+        run: |
+          set -uo pipefail
+          for _ in $(seq 1 60); do
+            state=$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}" --jq 'if .merged then "merged" elif .state == "closed" then "closed" else "open" end')
+            case "$state" in
+              merged)
+                if gh workflow run deps-promote.yml --ref dev; then echo "Promotion started."; exit 0; fi
+                echo "::error::Could not start the promotion workflow."
+                exit 1 ;;
+              closed) echo "PR closed without merging."; exit 0 ;;
+            esac
+            sleep 30
+          done
+          echo "::notice::Not merged within 30 minutes; the scheduled promotion will pick it up."
 
       - name: Explain a skipped merge
         if: steps.classify.outputs.eligible != 'true'

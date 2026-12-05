@@ -5,8 +5,9 @@ import {
   createLinkCode,
   getLinkRecord,
   recordFailedAttempt,
+  reserveAttempt,
 } from '../../src/links';
-import { setSessionStore } from '../../src/session';
+import { getSessionStore, setSessionStore } from '../../src/session';
 
 const KV_VARS = [
   'KV_REST_API_URL',
@@ -91,19 +92,63 @@ describe('one-time connect links', () => {
       expect(await getLinkRecord(code)).toBeNull();
     });
 
-    it('re-saves a failed attempt with only the remaining TTL', async () => {
+    it('creates the attempt counter with only the remaining TTL', async () => {
       vi.useFakeTimers();
+      const saved = new Map<string, unknown>();
+      const incrTtls: number[] = [];
       const store = {
-        load: vi.fn(),
-        save: vi.fn(async (_key: string, _value: unknown, _ttlSeconds?: number) => {}),
+        load: vi.fn(async (key: string) => saved.get(key) ?? null),
+        save: vi.fn(async (key: string, value: unknown) => {
+          saved.set(key, value);
+        }),
         clear: vi.fn(async () => {}),
+        incr: vi.fn(async (_key: string, ttl: number) => {
+          incrTtls.push(ttl);
+          return incrTtls.length;
+        }),
+        loadVersioned: vi.fn(async () => ({ value: null, version: 0 })),
+        saveVersioned: vi.fn(async () => 1),
+        compareAndSet: vi.fn(async () => true),
       };
       setSessionStore(store);
       const { code } = await createLinkCode('sub:a');
-      store.load.mockResolvedValue(store.save.mock.calls[0]?.[1]);
       vi.advanceTimersByTime(4 * 60_000);
       await recordFailedAttempt(code);
-      expect(store.save.mock.calls[1]?.[2]).toBe(LINK_CODE_TTL_SECONDS - 4 * 60);
+      expect(incrTtls).toEqual([LINK_CODE_TTL_SECONDS - 4 * 60]);
     });
+  });
+
+  it('never lets more than the cap of attempts through, even in parallel', async () => {
+    const { code } = await createLinkCode('sub:a');
+    const results = await Promise.all(Array.from({ length: 20 }, () => reserveAttempt(code)));
+    const granted = results.filter((r) => r !== null);
+    expect(granted.sort((a, b) => a! - b!)).toEqual([1, 2, 3, 4, 5].slice(0, LINK_MAX_ATTEMPTS));
+    expect(await getLinkRecord(code)).toBeNull();
+  });
+
+  it('keeps counting after the link is destroyed, so a late reservation gets no fresh slot', async () => {
+    const { code } = await createLinkCode('sub:a');
+    // Fill the cap in parallel: the over-cap reservations destroy the link.
+    await Promise.all(Array.from({ length: LINK_MAX_ATTEMPTS + 3 }, () => reserveAttempt(code)));
+    expect(await getLinkRecord(code)).toBeNull();
+    // A reservation that passed its link check before the destroy now increments:
+    // it must land above the cap, not restart at 1.
+    expect(await getSessionStore().incr(`lbv:link-tries:${code}`, 60)).toBeGreaterThan(LINK_MAX_ATTEMPTS);
+    // Same after a successful use.
+    const second = await createLinkCode('sub:b');
+    expect(await reserveAttempt(second.code)).toBe(1);
+    await consumeLinkCode(second.code);
+    expect(await getSessionStore().incr(`lbv:link-tries:${second.code}`, 60)).toBe(2);
+    expect(await reserveAttempt(second.code)).toBeNull();
+  });
+
+  it('counts attempts stored on a link minted before the separate counter', async () => {
+    const { code } = await createLinkCode('sub:a');
+    const store = getSessionStore();
+    const record = (await store.load(`lbv:link:${code}`)) as Record<string, unknown>;
+    await store.save(`lbv:link:${code}`, { ...record, attempts: LINK_MAX_ATTEMPTS - 1 });
+    expect((await getLinkRecord(code))?.attempts).toBe(LINK_MAX_ATTEMPTS - 1);
+    expect(await reserveAttempt(code)).toBe(LINK_MAX_ATTEMPTS); // the one attempt left
+    expect(await reserveAttempt(code)).toBeNull();
   });
 });

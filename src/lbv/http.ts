@@ -1,19 +1,20 @@
 import { CookieJar } from 'tough-cookie';
 import {
   BASE_URL,
-  CSRF_NAME_SALT,
-  CSRF_VALUE_SALT,
   DEFAULT_RATE_LIMIT_RETRY_DELAYS_MS,
   MAX_PACING_WAIT_MS,
   MAX_RETRY_DELAY_MS,
   REQUEST_TIMEOUT_MS,
   USER_AGENT,
+  callBudgetMs,
   minRequestIntervalMs,
 } from './config';
+import { BUILT_IN_SALTS, type CsrfSalts, cachedBundleSalts, currentSalts, discoverSalts } from './csrf';
 import {
   LbvApiError,
   LbvAuthError,
   LbvBlockedError,
+  LbvBudgetError,
   LbvNotAuthenticatedError,
   LbvRateLimitError,
   LbvTimeoutError,
@@ -52,6 +53,12 @@ export interface LbvHttpOptions {
   sleep?: (ms: number) => Promise<void>;
   /** Abort one round trip after this long (default REQUEST_TIMEOUT_MS). */
   requestTimeoutMs?: number;
+  /**
+   * Total time this client may spend on requests, counted from construction
+   * (default LBV_CALL_BUDGET_MS or 50 s). One client serves one tool call, so
+   * this keeps a whole tool call under the route's time limit.
+   */
+  callBudgetMs?: number;
 }
 
 interface RequestOptions {
@@ -65,6 +72,8 @@ interface RequestOptions {
   xhr?: boolean;
   /** Internal: prevents infinite auto re-login loops. */
   _isRetry?: boolean;
+  /** When false, send no cookies and keep none from the answer (static files). */
+  cookies?: boolean;
 }
 
 const realSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -81,6 +90,7 @@ async function pace(
   intervalMs: number,
   sleep: (ms: number) => Promise<void>,
   deadlineAt: number | null = null,
+  onDeadline: () => Error = () => new LbvTimeoutError(new URL(url).pathname, 0, false),
 ): Promise<void> {
   if (intervalMs <= 0) return;
   const host = new URL(url).host;
@@ -88,9 +98,7 @@ async function pace(
   const slot = Math.max(now, nextSlotAt.get(host) ?? 0);
   const wait = slot - now;
   // Don't reserve a slot the caller could not use before its deadline.
-  if (deadlineAt !== null && slot >= deadlineAt) {
-    throw new LbvTimeoutError(new URL(url).pathname, 0, false);
-  }
+  if (deadlineAt !== null && slot >= deadlineAt) throw onDeadline();
   if (wait > MAX_PACING_WAIT_MS) {
     throw new LbvRateLimitError(
       new URL(url).pathname,
@@ -106,6 +114,12 @@ async function pace(
   // dispatch in between and overdue requests are spaced out again.
   let gap = (lastDispatchAt.get(host) ?? 0) + intervalMs - Date.now();
   while (gap > 0) {
+    // Never sleep past the caller's deadline: fail now instead, and give back
+    // the slot (when no one has queued behind it) so no one waits for it.
+    if (deadlineAt !== null && Date.now() + gap >= deadlineAt) {
+      if (nextSlotAt.get(host) === slot + intervalMs) nextSlotAt.set(host, slot);
+      throw onDeadline();
+    }
     await sleep(gap);
     gap = (lastDispatchAt.get(host) ?? 0) + intervalMs - Date.now();
   }
@@ -144,6 +158,17 @@ async function isCloudflareBlock(res: Response): Promise<boolean> {
   );
 }
 
+/**
+ * A few endpoints (promo verification, profile, addresses) answer a logged-out
+ * request with a 400 whose body asks the user to log in ("Connectez-vous…").
+ * Only that 400 means "logged out"; any other 400 is the request itself.
+ */
+async function isLoggedOut400(res: Response): Promise<boolean> {
+  if (res.status !== 400) return false;
+  const text = await res.clone().text().catch(() => '');
+  return /connectez[- ]vous|non connect|not logged in|login required/i.test(text);
+}
+
 /** A 3xx is how this site answers a logged-out request on most endpoints. */
 function isRedirect(res: Response): boolean {
   return res.status >= 300 && res.status < 400;
@@ -164,13 +189,16 @@ export function parseCsrf(html: string): { csrfname: string; csrfvalue: string }
 }
 
 /** Append the static bundle salts to the raw hidden-input CSRF values. */
-export function saltCsrf(tokens: { csrfname: string; csrfvalue: string }): {
+export function saltCsrf(
+  tokens: { csrfname: string; csrfvalue: string },
+  salts: Pick<CsrfSalts, 'name' | 'value'> = BUILT_IN_SALTS,
+): {
   csrfname: string;
   csrfvalue: string;
 } {
   return {
-    csrfname: tokens.csrfname + CSRF_NAME_SALT,
-    csrfvalue: tokens.csrfvalue + CSRF_VALUE_SALT,
+    csrfname: tokens.csrfname + salts.name,
+    csrfvalue: tokens.csrfvalue + salts.value,
   };
 }
 
@@ -191,6 +219,9 @@ export class LbvHttp {
   private readonly requestTimeoutMs: number;
   /** Absolute time (ms since epoch) after which no request is started or awaited; null = none. */
   private deadlineAt: number | null = null;
+  /** The whole call's budget and when it runs out (ms since epoch). */
+  private readonly budgetMs: number;
+  private readonly callDeadlineAt: number;
 
   constructor(opts: LbvHttpOptions = {}) {
     this.jar = opts.jar ?? new CookieJar();
@@ -202,6 +233,9 @@ export class LbvHttp {
     this.retryDelaysMs = opts.retryDelaysMs ?? DEFAULT_RATE_LIMIT_RETRY_DELAYS_MS;
     this.sleep = opts.sleep ?? realSleep;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
+    // Whole milliseconds: AbortSignal.timeout refuses a fractional delay.
+    this.budgetMs = Math.floor(opts.callBudgetMs ?? callBudgetMs());
+    this.callDeadlineAt = Date.now() + this.budgetMs;
   }
 
   /**
@@ -213,9 +247,22 @@ export class LbvHttp {
     this.deadlineAt = at;
   }
 
-  /** Milliseconds left before the deadline (Infinity when none is set). */
+  /** The earlier of the scoped deadline (setDeadline) and the call budget. */
+  private effectiveDeadline(): number {
+    return this.deadlineAt === null ? this.callDeadlineAt : Math.min(this.deadlineAt, this.callDeadlineAt);
+  }
+
+  /** Milliseconds left before the effective deadline. */
   private remainingMs(): number {
-    return this.deadlineAt === null ? Infinity : this.deadlineAt - Date.now();
+    return this.effectiveDeadline() - Date.now();
+  }
+
+  /** The timeout error for hitting the effective deadline: the budget's own when it is the limit. */
+  private deadlineError(path: string, timeoutMs: number, dispatched: boolean): LbvTimeoutError {
+    const budgetIsLimit = this.deadlineAt === null || this.callDeadlineAt <= this.deadlineAt;
+    return budgetIsLimit
+      ? new LbvBudgetError(path, this.budgetMs, dispatched)
+      : new LbvTimeoutError(path, timeoutMs, dispatched);
   }
 
   hasCredentials(): boolean {
@@ -277,14 +324,18 @@ export class LbvHttp {
       headers.set('content-type', 'application/json; charset=UTF-8');
     }
 
-    const res = await this.send(method, url, path, headers, body);
+    let res = await this.send(method, url, path, headers, body, opts.cookies !== false);
 
     const isAuthEndpoint = path.includes('/connexion');
     // Logged-out JSON and page endpoints redirect to `/` rather than answering
-    // 401, so a redirect counts as "unauthenticated" too. login() issues its
-    // own requests with _isRetry, so the handshake can never recurse here.
+    // 401, so a redirect counts as "unauthenticated" too. A plain 400 does
+    // not: it is the site rejecting the request itself (bad id, invalid code),
+    // and a login plus retry would only spend three more paced requests on it.
+    // The exception is the 400 that asks the user to log in (isLoggedOut400).
+    // login() issues its own requests with _isRetry, so the handshake can
+    // never recurse here.
     const looksUnauthenticated =
-      isRedirect(res) || res.status === 400 || res.status === 401 || res.status === 403;
+      isRedirect(res) || res.status === 401 || res.status === 403 || (await isLoggedOut400(res));
     if (looksUnauthenticated && !opts._isRetry && !isAuthEndpoint && this.credentials) {
       const relogged = await this.login().then(
         () => true,
@@ -295,9 +346,11 @@ export class LbvHttp {
         },
       );
       if (relogged) {
+        await res.body?.cancel().catch(() => undefined);
         return this.request(method, path, { ...opts, _isRetry: true });
       }
     }
+    res = await this.settle(res);
     return res;
   }
 
@@ -313,16 +366,22 @@ export class LbvHttp {
     path: string,
     headers: Headers,
     body: string | undefined,
+    withCookies = true,
   ): Promise<Response> {
     const retries = method === 'GET' ? this.retryDelaysMs : [];
     for (let attempt = 0; ; attempt++) {
-      await this.applyCookies(url, headers);
+      if (withCookies) await this.applyCookies(url, headers);
       // Nothing may be awaited between pacing and the fetch, or the recorded
       // dispatch time drifts from the real one.
-      await pace(url, this.minIntervalMs, this.sleep, this.deadlineAt);
+      await pace(url, this.minIntervalMs, this.sleep, this.effectiveDeadline(), () =>
+        this.deadlineError(path, 0, false),
+      );
       const remaining = this.remainingMs();
-      if (remaining <= 0) throw new LbvTimeoutError(path, 0, false);
+      if (remaining <= 0) throw this.deadlineError(path, 0, false);
       const timeoutMs = Math.min(this.requestTimeoutMs, remaining);
+      // Decided before dispatch: when both limits are equal, the deadline wins,
+      // so the caller still gets the "check before repeating" message.
+      const deadlineLimits = remaining <= this.requestTimeoutMs;
       let res: Response;
       try {
         res = await this.fetchImpl(url, {
@@ -336,14 +395,22 @@ export class LbvHttp {
         });
       } catch (err) {
         if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
-          throw new LbvTimeoutError(path, timeoutMs);
+          throw this.abortError(path, timeoutMs, deadlineLimits);
         }
         throw err;
       }
-      await this.storeCookies(url, res);
+      if (withCookies) await this.storeCookies(url, res);
 
       if (await isCloudflareBlock(res)) throw new LbvBlockedError(res.status, path);
-      if (res.status !== 429) return res;
+      if (res.status !== 429) {
+        // A redirect or 401/403 is judged on its status alone, so request() can
+        // start a re-login without waiting for the body; it settles it later.
+        if (isRedirect(res) || res.status === 401 || res.status === 403) {
+          this.unsettled.set(res, { path, timeoutMs, deadlineLimits });
+          return res;
+        }
+        return this.buffer(res, path, timeoutMs, deadlineLimits);
+      }
 
       const hinted = retryAfterMs(res);
       await res.body?.cancel().catch(() => undefined);
@@ -364,6 +431,55 @@ export class LbvHttp {
     }
   }
 
+  /**
+   * Read the body while the request's abort signal still guards it, so a body
+   * that stalls past the deadline ends with the same typed error as a stalled
+   * fetch (callers such as reorder rely on LbvTimeoutError), not a bare abort.
+   */
+  private async buffer(
+    res: Response,
+    path: string,
+    timeoutMs: number,
+    deadlineLimits: boolean,
+  ): Promise<Response> {
+    const init = { status: res.status, statusText: res.statusText, headers: res.headers };
+    if ([101, 204, 205, 304].includes(res.status)) return new Response(null, init);
+    try {
+      return new Response(await res.arrayBuffer(), init);
+    } catch (err) {
+      if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+        throw this.abortError(path, timeoutMs, deadlineLimits);
+      }
+      throw err;
+    }
+  }
+
+  /** Responses send() returned before reading their body (see send). */
+  private readonly unsettled = new WeakMap<
+    Response,
+    { path: string; timeoutMs: number; deadlineLimits: boolean }
+  >();
+
+  /** Read the body of a response send() left unread, under the same rules as buffer(). */
+  private async settle(res: Response): Promise<Response> {
+    const pending = this.unsettled.get(res);
+    if (!pending) return res;
+    this.unsettled.delete(res);
+    if (isRedirect(res)) {
+      // A redirect that survived recovery means "logged out", whatever its
+      // body says: drop the body so callers classify it from the status alone.
+      await res.body?.cancel().catch(() => undefined);
+      return new Response(null, { status: res.status, statusText: res.statusText, headers: res.headers });
+    }
+    return this.buffer(res, pending.path, pending.timeoutMs, pending.deadlineLimits);
+  }
+
+  /** The typed error for an aborted fetch or body read. */
+  private abortError(path: string, timeoutMs: number, deadlineLimits: boolean): Error {
+    // Cut short by the deadline rather than by the per-request timeout.
+    return deadlineLimits ? this.deadlineError(path, timeoutMs, true) : new LbvTimeoutError(path, timeoutMs);
+  }
+
   /** Log in via POST /connexion using the verified CSRF handshake. */
   async login(creds?: Credentials): Promise<void> {
     const c = creds ?? this.credentials;
@@ -372,9 +488,32 @@ export class LbvHttp {
     // 1. Fetch a page to obtain a PHPSESSID and the current CSRF hidden inputs.
     const pageRes = await this.request('GET', '/', { xhr: false, _isRetry: true });
     const html = await pageRes.text();
-    const salted = saltCsrf(parseCsrf(html));
+    const tokens = parseCsrf(html);
+    const salts = currentSalts(html);
+    try {
+      await this.postLogin(c, saltCsrf(tokens, salts));
+    } catch (err) {
+      if (!(err instanceof LbvAuthError)) throw err;
+      // The salts may have changed with a site redeploy: look for them in the
+      // site's JS (at most once a day per process) and retry only if they differ.
+      // Bundle reads never start a login of their own and never touch the
+      // session cookies this login depends on.
+      const found = await discoverSalts(html, this.baseUrl + '/', (url) => this.readBundle(url));
+      // Another login in this process may have cached newer salts meanwhile,
+      // even when this page carries (stale) inline ones.
+      const fresh = found ?? cachedBundleSalts();
+      if (!fresh || (fresh.name === salts.name && fresh.value === salts.value)) throw err;
+      await this.postLogin(c, saltCsrf(tokens, fresh));
+    }
+  }
 
-    // 2. POST the login form. Success = 2xx and no `error` in the JSON body.
+  /** GET a static script: no login on failure, no cookies sent or kept. */
+  readBundle(url: string): Promise<string> {
+    return this.getText(url, { _isRetry: true, cookies: false });
+  }
+
+  /** 2. POST the login form. Success = 2xx and no `error` in the JSON body. */
+  private async postLogin(c: Credentials, salted: { csrfname: string; csrfvalue: string }): Promise<void> {
     const res = await this.request('POST', '/connexion', {
       form: {
         email: c.email,

@@ -1,15 +1,29 @@
-import { hasOAuthConfig } from '../../../src/auth';
+import { hasOAuthConfig, namedTokenStatus, verifyToken } from '../../../src/auth';
 import { hasCredKey } from '../../../src/crypto';
+import { readRedisEnv } from '../../../src/session';
 
 export const dynamic = 'force-dynamic';
 
+function json(body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status: 200,
+    headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
+  });
+}
+
 /**
- * Liveness + configuration probe. No auth required — it never touches the
- * account or returns secrets, only whether the server is wired up correctly.
+ * Liveness probe for anyone; the configuration details (which auth paths and
+ * keys are set) only for a caller with a valid bearer token, since they tell
+ * an attacker which doors exist.
  */
-export function GET(): Response {
-  const sessionStore =
-    process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL ? 'kv' : 'memory';
+export async function GET(req: Request): Promise<Response> {
+  const bearer = req.headers.get('authorization')?.match(/^Bearer\s+(.+)$/i)?.[1];
+  const authorized = bearer ? Boolean(await verifyToken(req, bearer)) : false;
+  if (!authorized) return json({ status: 'ok', service: 'labellevie-mcp' });
+
+  // Same test the store itself applies (URL and token), so a half-configured
+  // KV never reads as ready.
+  const sessionStore = readRedisEnv() ? 'kv' : 'memory';
   const credKey = hasCredKey();
   const body = {
     status: 'ok',
@@ -17,6 +31,8 @@ export function GET(): Response {
     version: '0.2.0',
     config: {
       apiToken: Boolean(process.env.LBV_API_TOKEN),
+      namedTokens: namedTokenStatus().count,
+      ...(namedTokenStatus().error ? { namedTokensError: namedTokenStatus().error } : {}),
       oauth: hasOAuthConfig(),
       credKey,
       sessionStore,
@@ -25,8 +41,5 @@ export function GET(): Response {
       connectReady: sessionStore === 'kv' && credKey,
     },
   };
-  return new Response(JSON.stringify(body), {
-    status: 200,
-    headers: { 'content-type': 'application/json' },
-  });
+  return json(body);
 }

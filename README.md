@@ -2,8 +2,9 @@
 
 An [MCP](https://modelcontextprotocol.io) server (plus an optional thin `lbv` CLI) that lets an AI
 agent do the groceries on [labellevie.com](https://www.labellevie.com) — search the catalog, fill the
-basket, reorder past shops, check delivery coverage and slots, and assemble a **ready-to-pay
-summary**. It is built on the private JSON API the website itself uses (backend: Deleev). This repo
+basket, reorder past shops, manage favorites lists, check delivery coverage and slots, and assemble a
+**ready-to-pay summary**. It is built on the private JSON API the website itself uses (backend:
+Deleev). This repo
 is a **blueprint for a remote MCP server** for La Belle Vie: deploy **your own** copy on
 Vercel (this repository is not a hosted public MCP). Swap the `src/lbv/*` client layer to
 bring another service to your agent. Lineage and freeze tags live in [HISTORY.md](./HISTORY.md).
@@ -36,6 +37,9 @@ written once in `src/lbv/*` and both surfaces are thin.
 
 ## Tools
 
+The server registers **20 tools** (the contract test asserts this set exactly). There is no tool
+that places or pays for an order.
+
 | Tool | Auth | What it does |
 |---|---|---|
 | `search_products(query, page?, perPage?, categoryId?)` | — | Search the catalog (id, name, price, unit, stock, sale, categories); `categoryId` keeps only products in that category or its subcategories |
@@ -52,7 +56,7 @@ written once in `src/lbv/*` and both surfaces are thin.
 | `list_usual_products()` | connect | Most-ordered products with price, unit and aisle |
 | `reorder(orderId)` | connect | Add every product from a past order into the basket |
 | `list_favorites(listId?)` | connect | The account's favorites lists (the site's "listes favoris") with their products |
-| `add_to_favorites(productId, listId?, listName?)` | connect | Add a product to a favorites list; `listName` finds or creates the list, no list at all → "Mes favoris" |
+| `add_to_favorites(productId, listId?, listName?)` | connect | Add a product to a favorites list; `listName` finds or creates the list. Omit both list args only when the account has one list (none → creates "Mes favoris"; two or more → pass `listId` or `listName`) |
 | `remove_from_favorites(productId, listId?)` | connect | Remove a product from one list, or from every list it is on |
 | `prepare_checkout(postalCode, slotKey?)` | — | Ready-to-pay summary (totals, coverage, recommended slot, stock check, basket URL). **Does NOT pay.** |
 | `connect_account()` | — | One-time secure browser link to connect **your** LBV account — the password never passes through the chat |
@@ -193,9 +197,11 @@ LBV_MCP_URL=http://localhost:3000/mcp LBV_API_TOKEN=dev-token lbv search "lait"
 Without KV, `connect_account` links are stored in gitignored `.lbv-dev-store.json` so the `/mcp`
 and `/connect` routes share state. Production **must** use Vercel KV / Upstash.
 
-Health check (no auth): `GET /api/health` reports liveness and whether the bearer token / OAuth /
+Health check: `GET /api/health` answers `{"status":"ok"}` to anyone. With a valid bearer token
+(`Authorization: Bearer $LBV_API_TOKEN`) it also reports whether the bearer token / OAuth /
 KV / `LBV_CRED_KEY` are configured, plus `connectReady` (KV **and** key present — the
-account-connect flow will work). It never returns secrets.
+account-connect flow will work). It never returns secrets. On Vercel without KV the server refuses to
+fall back to a local file and every tool returns a clear configuration error.
 
 ## Environment variables
 
@@ -209,6 +215,8 @@ single-quote any value with `$`, a backtick, `\` or spaces, e.g. `LBV_PASSWORD='
 | `LBV_EMAIL`, `LBV_PASSWORD` | **Local only** (verify-auth + integration tests). The server never reads them — never set on Vercel. |
 | `LBV_CRED_KEY` | AES-256-GCM key encrypting connected users' credentials at rest (`openssl rand -hex 32`). Rotating it forces everyone to reconnect. |
 | `LBV_API_TOKEN` | Bearer token checked by the server; also given to the agent / CLI |
+| `CANARY_SECRET` | Optional: bearer token for `/api/canary` (16+ characters); the endpoint answers 404 without it |
+| `LBV_API_TOKENS` | Optional named tokens, `alice:token1,bob:token2`: each name is its own caller with its own connected account; remove an entry to revoke one token. A name is an identity: to rotate a token keep its name; for a new person use a new name, never a revoked one (it would inherit that cart and connected account), and wait 10 minutes after revoking before reusing anything so pending connect links expire |
 | `DESCOPE_PROJECT_ID` | Descope project id — enables the OAuth path (not a secret) |
 | `LBV_ALLOWED_EMAIL` | **The OAuth security boundary**: only a token with this email claim is accepted (fail-closed) |
 | `LBV_ALLOWED_SUBJECT` | Same boundary keyed on the Descope user id (`U…`) in `sub` — covers tokens without an email claim; either match suffices |
@@ -267,6 +275,11 @@ npm run capture-fixtures     # re-capture the orders/favorites responses into a 
   With the repo secrets `LBV_EMAIL` / `LBV_PASSWORD` it also runs the account cases (login, orders,
   favorites); without them, only the guest cases. Kept off the PR path so a flaky external API never
   blocks a merge.
+- **`.github/workflows/canary.yml`** (daily, and via *Run workflow*): calls `/api/canary` on the production
+  deployment, which runs six paced, guest-only reads of labellevie.com from Vercel's own IPs (login form CSRF
+  inputs, CSRF salts, search, category tree, delivery slots, postal coverage), never from a cache. A failure opens one issue labelled `canary`, or
+  comments on the open one. Needs repo secrets `CANARY_URL` (the deployment's base URL, which must start with `https://`) and `CANARY_SECRET`
+  (16+ characters, also set on Vercel); without them it warns and passes.
 - **Dependabot** (`.github/dependabot.yml`, Mondays 06:00 Paris): every update PR, security ones
   included, is retargeted to `dev` and auto-merged there once CI is green and it has no conflicts
   (`dependabot-auto-merge.yml`; majors stay open). CodeRabbit skips these PRs; Socket Security checks them.

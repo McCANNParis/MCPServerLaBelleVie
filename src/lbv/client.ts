@@ -242,6 +242,7 @@ export class LbvClient {
       const detail = err instanceof Error ? err.message : String(err);
       throw new Error(
         `Could not load the category taxonomy (${detail}). You can still use search_products without categoryId.`,
+        { cause: err },
       );
     }
   }
@@ -563,7 +564,23 @@ export class LbvClient {
     const removedFrom: FavoriteList[] = [];
     for (const list of targets) {
       if (!list.productIds.includes(id)) continue;
-      await this.http.sendJson('DELETE', buildFavoriteListProductPath(list.id, id));
+      const deletePath = buildFavoriteListProductPath(list.id, id);
+      try {
+        await this.http.sendJson('DELETE', deletePath);
+      } catch (err) {
+        // Out of time part-way: say which lists this call already changed, so
+        // a retry (which re-reads membership) is not guessed at.
+        if (err instanceof LbvTimeoutError && removedFrom.length > 0) {
+          // Only "not attempted" when the DELETE itself was never sent; a
+          // re-login that ran out of time after it does not say so.
+          const unsent = !err.dispatched && err.path === deletePath;
+          const current = unsent
+            ? `"${list.name}" (id ${list.id}) was not attempted.`
+            : `The removal from "${list.name}" (id ${list.id}) may or may not have gone through.`;
+          err.message += ` Already removed from: ${removedFrom.map((l) => `"${l.name}" (id ${l.id})`).join(', ')}. ${current}`;
+        }
+        throw err;
+      }
       removedFrom.push(list);
     }
     return { productId: id, removedFrom };

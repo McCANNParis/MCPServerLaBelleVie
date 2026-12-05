@@ -81,6 +81,26 @@ export class LbvTimeoutError extends Error {
   }
 }
 
+/**
+ * Thrown when a tool call has used up its whole time budget across all its
+ * La Belle Vie requests (see CALL_BUDGET_MS), before the platform would kill it.
+ */
+export class LbvBudgetError extends LbvTimeoutError {
+  constructor(
+    path: string,
+    readonly budgetMs: number,
+    dispatched = true,
+  ) {
+    super(path, budgetMs, dispatched);
+    // A subclass of LbvTimeoutError, so code that stops early on a timeout
+    // (reorder) handles it the same way; only the message differs.
+    this.message = dispatched
+      ? `La Belle Vie is slow right now: this request ran out of its ${Math.round(budgetMs / 1000)} s time limit before ${path} answered. The site may still have applied it: check the cart (view_cart) or favorites before repeating a change, then try again in a minute, one call at a time.`
+      : `La Belle Vie is slow right now: this request ran out of its ${Math.round(budgetMs / 1000)} s time limit before ${path} could be sent. Earlier steps of this call may already have been applied: check the cart (view_cart) or favorites before repeating a change, then try again in a minute, one call at a time.`;
+    this.name = 'LbvBudgetError';
+  }
+}
+
 /** True for errors that mean "the site is limiting us", which callers must not hide. */
 export function isUpstreamLimit(err: unknown): err is LbvRateLimitError | LbvBlockedError {
   return err instanceof LbvRateLimitError || err instanceof LbvBlockedError;
