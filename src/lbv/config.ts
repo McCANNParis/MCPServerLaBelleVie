@@ -78,3 +78,9 @@ export function minRequestIntervalMs(): number {
   const n = raw === undefined || raw === '' ? NaN : Number(raw);
   return Number.isFinite(n) && n >= 0 ? n : DEFAULT_MIN_REQUEST_INTERVAL_MS;
 }
+
+/**
+ * reorder stops sending products after this long, so it always answers within
+ * the route's maxDuration (60 s) with what was added and what remains.
+ */
+export const REORDER_TIME_BUDGET_MS = 40_000;

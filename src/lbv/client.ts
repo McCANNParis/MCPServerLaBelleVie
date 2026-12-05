@@ -1,4 +1,4 @@
-import { POSTAL_COVERAGE_TTL_SECONDS } from './config';
+import { POSTAL_COVERAGE_TTL_SECONDS, REORDER_TIME_BUDGET_MS } from './config';
 import { isUpstreamLimit } from './errors';
 import { LbvHttp, type Credentials, type LbvHttpOptions } from './http';
 import {
@@ -98,13 +98,15 @@ export interface ReorderResult {
   added: { productId: string; name: string | null; quantity: number }[];
   failed: { productId: string; name: string | null; reason: string }[];
   /**
-   * Items never sent because the site started rate-limiting: the reorder
-   * stopped instead of hammering it. Add them later with add_to_cart.
+   * Items not added because the reorder stopped early (the site started
+   * rate-limiting, or the time budget ran out). A 429 means the site refused
+   * the add, so the item that hit it is listed here too. Add them later with
+   * add_to_cart — not by calling reorder again, which would re-add the rest.
    */
   notAttempted: { productId: string; name: string | null; quantity: number }[];
   /** Why the reorder stopped early; null when every item was attempted. */
   stoppedReason: string | null;
-  /** The cart afterwards; null when the reorder stopped on a rate limit (not re-read). */
+  /** The cart afterwards; null when it was not re-read (stopped early) or that read failed. */
   cart: Cart | null;
 }
 
@@ -406,7 +408,12 @@ export class LbvClient {
   }
 
   /** Add every product from a past order into the cart. */
-  async reorder(orderId: string | number): Promise<ReorderResult> {
+  async reorder(
+    orderId: string | number,
+    opts: { timeBudgetMs?: number } = {},
+  ): Promise<ReorderResult> {
+    const started = Date.now();
+    const budget = opts.timeBudgetMs ?? REORDER_TIME_BUDGET_MS;
     const requested = await this.getOrderProducts(orderId);
     const added: ReorderResult['added'] = [];
     const failed: ReorderResult['failed'] = [];
@@ -414,6 +421,9 @@ export class LbvClient {
     let stoppedReason: string | null = null;
     for (const item of requested) {
       const entry = { productId: item.productId, name: item.name, quantity: item.quantity };
+      if (!stoppedReason && Date.now() - started > budget) {
+        stoppedReason = `Stopped after ${Math.round(budget / 1000)} s to stay within the server's time limit (La Belle Vie requests are paced). Add the remaining products with add_to_cart.`;
+      }
       if (stoppedReason) {
         notAttempted.push(entry);
         continue;
@@ -435,7 +445,8 @@ export class LbvClient {
         });
       }
     }
-    const cart = stoppedReason ? null : await this.getCart();
+    // Never lose the per-item results to a failed final read.
+    const cart = stoppedReason ? null : await this.getCart().catch(() => null);
     return { orderId: String(orderId), requested, added, failed, notAttempted, stoppedReason, cart };
   }
 

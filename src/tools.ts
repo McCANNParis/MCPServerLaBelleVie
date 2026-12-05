@@ -389,7 +389,7 @@ export function registerTools(server: McpServer): void {
         const text =
           `Reordered order ${orderId}: added ${result.added.length}/${result.requested.length} product(s)` +
           (result.failed.length ? `, ${result.failed.length} failed` : '') +
-          (result.cart ? `. Cart subtotal ${euro(result.cart.subtotal)}.` : '.') +
+          (result.cart ? `. Cart subtotal ${euro(result.cart.subtotal)}.` : '. (Cart not re-read; use view_cart.)') +
           (result.stoppedReason
             ? `\nStopped early, ${result.notAttempted.length} product(s) not added yet: ${result.stoppedReason}` +
               `\nNot added: ${result.notAttempted.map((p) => `${p.name ?? p.productId} (id ${p.productId}, qty ${p.quantity})`).join('; ')}`

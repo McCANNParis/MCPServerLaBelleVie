@@ -70,6 +70,7 @@ const realSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(reso
 // level: every client in this process shares one queue per host. Each request
 // reserves the next free slot, so concurrent tool calls are spaced out too.
 const nextSlotAt = new Map<string, number>();
+const lastDispatchAt = new Map<string, number>();
 
 async function pace(
   url: string,
@@ -90,11 +91,18 @@ async function pace(
   }
   nextSlotAt.set(host, slot + intervalMs);
   if (wait > 0) await sleep(wait);
+  // An event-loop stall can wake several reservations at once. Re-check the
+  // real time since the last dispatch; the check and the update below run in
+  // one synchronous step, so overdue continuations are spaced out again.
+  const gap = (lastDispatchAt.get(host) ?? 0) + intervalMs - Date.now();
+  if (gap > 0) await sleep(gap);
+  lastDispatchAt.set(host, Date.now());
 }
 
 /** Test seam: forget the pacing schedule. */
 export function resetPacingForTests(): void {
   nextSlotAt.clear();
+  lastDispatchAt.clear();
 }
 
 /** Parse Retry-After (seconds or HTTP date) into milliseconds, if present. */
@@ -277,8 +285,10 @@ export class LbvHttp {
   ): Promise<Response> {
     const retries = method === 'GET' ? this.retryDelaysMs : [];
     for (let attempt = 0; ; attempt++) {
-      await pace(url, this.minIntervalMs, this.sleep);
       await this.applyCookies(url, headers);
+      // Nothing may be awaited between pacing and the fetch, or the recorded
+      // dispatch time drifts from the real one.
+      await pace(url, this.minIntervalMs, this.sleep);
       const res = await this.fetchImpl(url, { method, headers, body, redirect: 'manual' });
       await this.storeCookies(url, res);
 

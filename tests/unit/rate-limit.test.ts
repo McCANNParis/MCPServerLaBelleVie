@@ -193,17 +193,37 @@ describe('Cloudflare blocks', () => {
 });
 
 describe('pacing', () => {
+  /** Fake fetch that records when each request was actually dispatched. */
+  function timedFetch(times: number[]) {
+    return (async () => {
+      times.push(Date.now());
+      return json({});
+    }) as unknown as typeof fetch;
+  }
+
   it('spaces requests to one host, across separate clients', async () => {
-    const waits: number[] = [];
-    const opts = { minIntervalMs: 1000, sleep: recordingSleep(waits), retryDelaysMs: [] };
-    const a = new LbvHttp({ ...opts, fetchImpl: queuedFetch([], [() => json({})]) });
-    const b = new LbvHttp({ ...opts, fetchImpl: queuedFetch([], [() => json({})]) });
-    await a.getJson('/api/panier');
-    await b.getJson('/api/panier');
-    await a.getJson('/api/panier');
-    expect(waits).toHaveLength(2);
-    expect(waits[1]).toBeGreaterThan(waits[0]);
-    expect(waits[1]).toBeLessThanOrEqual(2000);
+    const times: number[] = [];
+    const opts = { minIntervalMs: 60, retryDelaysMs: [], fetchImpl: timedFetch(times) };
+    const a = new LbvHttp(opts);
+    const b = new LbvHttp(opts);
+    await Promise.all([a.getJson('/x'), b.getJson('/y'), a.getJson('/z')]);
+    expect(times).toHaveLength(3);
+    expect(times[1] - times[0]).toBeGreaterThanOrEqual(55);
+    expect(times[2] - times[1]).toBeGreaterThanOrEqual(55);
+  });
+
+  it('keeps the spacing when an event-loop stall wakes several requests at once', async () => {
+    const times: number[] = [];
+    const http = new LbvHttp({ minIntervalMs: 40, retryDelaysMs: [], fetchImpl: timedFetch(times) });
+    const pending = [http.getJson('/a'), http.getJson('/b'), http.getJson('/c')];
+    // Block the event loop past both reserved slots.
+    const until = Date.now() + 120;
+    while (Date.now() < until) {
+      /* stall */
+    }
+    await Promise.all(pending);
+    expect(times[1] - times[0]).toBeGreaterThanOrEqual(35);
+    expect(times[2] - times[1]).toBeGreaterThanOrEqual(35);
   });
 
   it('fails fast instead of queuing far into the future', async () => {
@@ -245,6 +265,36 @@ describe('LbvClient under rate limiting', () => {
     expect(result.cart).toBeNull();
     // order + 2 adds; no further adds and no cart re-read after the 429.
     expect(calls).toHaveLength(3);
+  });
+
+  it('reorder stops at its time budget and reports what is left', async () => {
+    const order = {
+      id: 1,
+      products: [1, 2].map((n) => ({ product_id: n, quantity: 1, product: { id: n, name: `P${n}` } })),
+    };
+    const client = new LbvClient({
+      fetchImpl: queuedFetch([], [() => json(order), () => json(cartJson)]),
+      assumeLoggedIn: true,
+      credentials: { email: 'a@example.com', password: 'x' },
+    });
+    const result = await client.reorder('1', { timeBudgetMs: -1 });
+    expect(result.added).toEqual([]);
+    expect(result.notAttempted.map((a) => a.productId)).toEqual(['1', '2']);
+    expect(result.stoppedReason).toContain('time limit');
+    expect(result.cart).toBeNull();
+  });
+
+  it('reorder keeps its per-item results when the final cart read fails', async () => {
+    const order = { id: 1, products: [{ product_id: 1, quantity: 1, product: { id: 1, name: 'P1' } }] };
+    const client = new LbvClient({
+      fetchImpl: queuedFetch([], [() => json(order), () => json(cartJson), () => new Response('boom', { status: 500 })]),
+      assumeLoggedIn: true,
+      credentials: { email: 'a@example.com', password: 'x' },
+    });
+    const result = await client.reorder('1');
+    expect(result.added.map((a) => a.productId)).toEqual(['1']);
+    expect(result.cart).toBeNull();
+    expect(result.stoppedReason).toBeNull();
   });
 
   it('caches postal coverage across clients', async () => {
