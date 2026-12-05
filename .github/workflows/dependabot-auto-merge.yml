@@ -87,8 +87,6 @@ jobs:
           # PR's merge ref (the head merged into dev). Its result lands on the head commit, where
           # the earlier run against the old base can still satisfy the required check, so wait
           # for the dispatched run itself to succeed before enabling auto-merge.
-          last_id=$(gh api -X GET "repos/${GH_REPO}/commits/${HEAD_SHA}/check-runs" -f check_name="$CI_CHECK" \
-            --jq '[.check_runs[].id] | max // 0')
           for _ in $(seq 1 10); do
             m=$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}" --jq '.mergeable')
             [ "$m" != "null" ] && break; sleep 6
@@ -97,11 +95,15 @@ jobs:
             echo "::warning::PR does not merge cleanly into dev; leaving it for Dependabot to rebase or a person."
             echo "RETEST_FAILED=1" >> "$GITHUB_ENV"; exit 0
           fi
+          # Match the dispatched run itself: a workflow_dispatch run of ci.yml on this head,
+          # created after the dispatch (ci.yml checks out refs/pull/N/merge for it).
+          since=$(date -u -d '-5 seconds' +%Y-%m-%dT%H:%M:%SZ)
           gh workflow run ci.yml --ref "$HEAD_REF" -f checkout_ref="refs/pull/${PR_NUMBER}/merge"
           run_id=""
           for _ in $(seq 1 30); do
-            run_id=$(gh api -X GET "repos/${GH_REPO}/commits/${HEAD_SHA}/check-runs" -f check_name="$CI_CHECK" \
-              --jq "[.check_runs[] | select(.id > ${last_id}) | .id] | max // empty")
+            run_id=$(gh api -X GET "repos/${GH_REPO}/actions/workflows/ci.yml/runs" \
+              -f event=workflow_dispatch -f head_sha="$HEAD_SHA" -f created=">=${since}" -f per_page=10 \
+              --jq '[.workflow_runs[].id] | min // empty')
             [ -n "$run_id" ] && break
             sleep 10
           done
@@ -109,9 +111,10 @@ jobs:
             echo "::warning::The re-test against dev did not start; auto-merge not enabled."
             echo "RETEST_FAILED=1" >> "$GITHUB_ENV"; exit 0
           fi
+          echo "Waiting for re-test run ${run_id}."
           conclusion=""
           for _ in $(seq 1 90); do
-            conclusion=$(gh api "repos/${GH_REPO}/check-runs/${run_id}" --jq 'if .status == "completed" then .conclusion else "" end')
+            conclusion=$(gh api "repos/${GH_REPO}/actions/runs/${run_id}" --jq 'if .status == "completed" then .conclusion else "" end')
             [ -n "$conclusion" ] && break
             sleep 10
           done
