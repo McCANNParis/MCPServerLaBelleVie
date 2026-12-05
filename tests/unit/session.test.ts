@@ -3,8 +3,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  CAS_SCRIPT,
   FileSessionStore,
+  SAVE_VERSIONED_SCRIPT,
   SessionStoreConfigError,
+  UpstashSessionStore,
+  VERSION_GRACE_SECONDS,
   getSessionStore,
   sessionKeyFor,
   setSessionStore,
@@ -152,6 +156,27 @@ describe('versioned values and counters (in-memory store)', () => {
     now.mockReturnValue(1_000_000 + 600_000);
     expect(await store.load('ip')).toBeNull();
     expect(await store.incr('ip', 600)).toBe(1);
+  });
+});
+
+describe('Upstash store version keys', () => {
+  it('keep a version key alive past its value, so a re-created record never reuses a version', async () => {
+    const calls: { script: string; args: string[] }[] = [];
+    const redis = {
+      eval: async (script: string, _keys: string[], args: string[]) => {
+        calls.push({ script, args });
+        return 1;
+      },
+    };
+    const store = new UpstashSessionStore(redis as never);
+    await store.saveVersioned('conn', { a: 1 }, 600);
+    await store.compareAndSet('conn', 1, { a: 2 }, 600);
+    const [save, cas] = calls;
+    expect(save.script).toBe(SAVE_VERSIONED_SCRIPT);
+    expect(Number(save.args[2])).toBe(600 + VERSION_GRACE_SECONDS);
+    expect(cas.script).toBe(CAS_SCRIPT);
+    expect(Number(cas.args[3])).toBe(600 + VERSION_GRACE_SECONDS);
+    expect(VERSION_GRACE_SECONDS).toBeGreaterThan(60); // longer than any tool call
   });
 });
 

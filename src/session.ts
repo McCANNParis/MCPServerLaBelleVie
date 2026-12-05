@@ -14,8 +14,8 @@ export interface SessionStore {
   load(key: string): Promise<unknown | null>;
   save(key: string, jar: unknown, ttlSeconds?: number): Promise<void>;
   /**
-   * Delete a key. A versioned key's version counter is kept (it expires with
-   * the value's last TTL), so a record deleted and then re-created gets a new
+   * Delete a key. A versioned key's version counter is kept (it expires an
+   * hour after the value's last TTL), so a record deleted and then re-created gets a new
    * version, and a call still holding the old version cannot overwrite it.
    */
   clear(key: string): Promise<void>;
@@ -141,18 +141,25 @@ export const INCR_SCRIPT = `local v = redis.call('INCR', KEYS[1])
 if v == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
 return v`;
 
+/**
+ * A version key outlives its value by this long, so a version is never handed
+ * out again while a call that read it can still write back (a call is capped
+ * at 60 s): a record that expires and is re-created continues the count.
+ */
+export const VERSION_GRACE_SECONDS = 3600;
+
 export const SAVE_VERSIONED_SCRIPT = `local v = redis.call('INCR', KEYS[2])
 redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
-redis.call('EXPIRE', KEYS[2], ARGV[2])
+redis.call('EXPIRE', KEYS[2], ARGV[3])
 return v`;
 
 export const CAS_SCRIPT = `local v = tonumber(redis.call('GET', KEYS[2]) or '0')
 if redis.call('EXISTS', KEYS[1]) == 0 or v ~= tonumber(ARGV[1]) then return 0 end
 redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
-redis.call('SET', KEYS[2], v + 1, 'EX', ARGV[3])
+redis.call('SET', KEYS[2], v + 1, 'EX', ARGV[4])
 return 1`;
 
-class UpstashSessionStore implements SessionStore {
+export class UpstashSessionStore implements SessionStore {
   constructor(private redis: Redis) {}
 
   async load(key: string): Promise<unknown | null> {
@@ -162,7 +169,7 @@ class UpstashSessionStore implements SessionStore {
     await this.redis.set(key, jar, { ex: ttlSeconds });
   }
   async clear(key: string): Promise<void> {
-    // Only the value: the version key expires on its own (see SessionStore.clear).
+    // Only the value: the version key expires on its own, after the value (see SessionStore.clear).
     await this.redis.del(key);
   }
   async incr(key: string, ttlSeconds: number): Promise<number> {
@@ -176,14 +183,18 @@ class UpstashSessionStore implements SessionStore {
   async saveVersioned(key: string, value: unknown, ttlSeconds: number): Promise<number> {
     // JSON-encode like redis.set() does, so redis.get() parses it back the same way.
     return Number(
-      await this.redis.eval(SAVE_VERSIONED_SCRIPT, [key, versionKey(key)], [JSON.stringify(value), String(ttlSeconds)]),
+      await this.redis.eval(
+        SAVE_VERSIONED_SCRIPT,
+        [key, versionKey(key)],
+        [JSON.stringify(value), String(ttlSeconds), String(ttlSeconds + VERSION_GRACE_SECONDS)],
+      ),
     );
   }
   async compareAndSet(key: string, expectedVersion: number, value: unknown, ttlSeconds: number): Promise<boolean> {
     const done = await this.redis.eval(
       CAS_SCRIPT,
       [key, versionKey(key)],
-      [String(expectedVersion), JSON.stringify(value), String(ttlSeconds)],
+      [String(expectedVersion), JSON.stringify(value), String(ttlSeconds), String(ttlSeconds + VERSION_GRACE_SECONDS)],
     );
     return Number(done) === 1;
   }
