@@ -117,7 +117,7 @@ describe.skipIf(!LIVE)('live La Belle Vie API (read-only / self-reverting)', () 
     await client.removeFromCart(product.id, 1);
     const after = qtyOf((await client.getCart()).lines);
     expect(after).toBe(before);
-  });
+  }, 60_000);
 
   it.skipIf(!credentials)(
     'reads the recent orders and usual products pages',
