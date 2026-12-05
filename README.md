@@ -275,6 +275,8 @@ npm run capture-fixtures     # re-capture the orders/favorites responses into a 
   to `main`. Label the PR `no-auto-merge` to hold a release.
 - **`.github/workflows/auto-merge.yml`**: every non-draft PR into `dev` from this repository gets GitHub
   auto-merge (squash) and merges once CI is green with no conflicts; the label `no-auto-merge` opts out.
+  Add the label before CI turns green: it stops anything not yet merged, but a merge already done
+  has to be reverted.
 - **Agent skills** in `.claude/skills/`: `steward` (PR conventions), `merge-pr-risk` (rate a PR before
   merging) and `live-test-mcp` (run and drive the server as an MCP client).
 
