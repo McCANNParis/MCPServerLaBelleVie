@@ -95,15 +95,15 @@ jobs:
             echo "::warning::PR does not merge cleanly into dev; leaving it for Dependabot to rebase or a person."
             echo "RETEST_FAILED=1" >> "$GITHUB_ENV"; exit 0
           fi
-          # Match the dispatched run itself: a workflow_dispatch run of ci.yml on this head,
-          # created after the dispatch (ci.yml checks out refs/pull/N/merge for it).
-          since=$(date -u -d '-5 seconds' +%Y-%m-%dT%H:%M:%SZ)
-          gh workflow run ci.yml --ref "$HEAD_REF" -f checkout_ref="refs/pull/${PR_NUMBER}/merge"
+          # Match the dispatched run itself by a unique id carried in its run name.
+          dispatch_id="dependabot-${PR_NUMBER}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh workflow run ci.yml --ref "$HEAD_REF" \
+            -f checkout_ref="refs/pull/${PR_NUMBER}/merge" -f dispatch_id="$dispatch_id"
           run_id=""
           for _ in $(seq 1 30); do
             run_id=$(gh api -X GET "repos/${GH_REPO}/actions/workflows/ci.yml/runs" \
-              -f event=workflow_dispatch -f head_sha="$HEAD_SHA" -f created=">=${since}" -f per_page=10 \
-              --jq '[.workflow_runs[].id] | min // empty')
+              -f event=workflow_dispatch -f head_sha="$HEAD_SHA" -f per_page=20 \
+              | jq -r --arg t "CI retest ${dispatch_id}" '[.workflow_runs[] | select(.display_title == $t) | .id] | first // empty')
             [ -n "$run_id" ] && break
             sleep 10
           done

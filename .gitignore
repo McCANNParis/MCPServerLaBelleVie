@@ -33,4 +33,4 @@ CLAUDE.md
 AGENTS.md
 
 # KV-less local next dev — shared cookie/connection store (see src/session.ts)
-.lbv-dev-store.json
+.lbv-dev-store.json*

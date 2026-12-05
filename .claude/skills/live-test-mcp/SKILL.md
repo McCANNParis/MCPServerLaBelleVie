@@ -10,7 +10,7 @@ description: Build, start and live-test this MCP server end to end as a real MCP
 ```bash
 node -v                      # needs 24+; on cloud sandboxes: export PATH=/opt/node24/bin:$PATH
 npm ci && npm run build
-rm -f .lbv-dev-store.json                      # start from an empty local store
+[ -f .lbv-dev-store.json ] && mv .lbv-dev-store.json .lbv-dev-store.json.bak   # keep your own local connections aside
 export LBV_API_TOKEN=$(openssl rand -hex 32)   # throwaway token for this run only
 # Empty KV variables keep the server off any shared store, even if .env.local sets them
 # (Next.js never overrides a variable already in the environment).
@@ -25,10 +25,11 @@ Never live-test against a shared KV store: every static-token caller shares one 
 `connect_account` here would replace the connection other deployments use.
 
 Without KV, both `next start` and `next dev` keep connections in `.lbv-dev-store.json` in the working
-directory. It is a file, not memory: it survives restarts and holds the encrypted credentials and the cookie
-jar. They are encrypted with `LBV_CRED_KEY`, which the server does not generate; a later run with another key
-still reports the account as connected but cannot decrypt it, so account tools ask to reconnect. Delete the
-file when you are done (`rm -f .lbv-dev-store.json`).
+directory. It is a file, not memory: it survives restarts and holds the credentials, encrypted with
+`LBV_CRED_KEY`, and the session cookie jar, which is stored as is. The server does not generate the key; a
+later run with another key still reports the account as connected but cannot decrypt it, so account tools ask
+to reconnect. When you are done, delete the test store and put yours back:
+`rm -f .lbv-dev-store.json; [ -f .lbv-dev-store.json.bak ] && mv .lbv-dev-store.json.bak .lbv-dev-store.json`.
 
 ## 2. Drive it with the SDK client
 

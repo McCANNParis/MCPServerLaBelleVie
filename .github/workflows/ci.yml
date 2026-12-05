@@ -1,4 +1,7 @@
 name: CI
+# A dispatch can pass dispatch_id so its caller can find this exact run; other
+# runs keep GitHub's default name (an empty run-name falls back to it).
+run-name: ${{ inputs.dispatch_id && format('CI retest {0}', inputs.dispatch_id) || '' }}
 
 on:
   push:
@@ -13,6 +16,10 @@ on:
     inputs:
       checkout_ref:
         description: 'Ref to test instead of the dispatched branch (e.g. refs/pull/12/merge)'
+        required: false
+        default: ''
+      dispatch_id:
+        description: 'Unique id the caller uses to find this run (sets the run name)'
         required: false
         default: ''
 
