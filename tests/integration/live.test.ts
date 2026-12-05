@@ -122,7 +122,7 @@ describe.skipIf(!LIVE)('live La Belle Vie API (read-only / self-reverting)', () 
     await client.removeFromCart(product.id, 1);
     const after = qtyOf((await client.getCart()).lines);
     expect(after).toBe(before);
-  });
+  }, 60_000);
 
   it.skipIf(!credentials)('logs in and reads the profile of the configured account', async () => {
     const profile = await client.getProfile();

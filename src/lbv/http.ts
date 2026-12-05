@@ -3,9 +3,23 @@ import {
   BASE_URL,
   CSRF_NAME_SALT,
   CSRF_VALUE_SALT,
+  DEFAULT_RATE_LIMIT_RETRY_DELAYS_MS,
+  MAX_PACING_WAIT_MS,
+  MAX_RETRY_DELAY_MS,
+  REQUEST_TIMEOUT_MS,
   USER_AGENT,
+  minRequestIntervalMs,
 } from './config';
-import { LbvApiError, LbvAuthError, LbvNotAuthenticatedError, extractApiError } from './errors';
+import {
+  LbvApiError,
+  LbvAuthError,
+  LbvBlockedError,
+  LbvNotAuthenticatedError,
+  LbvRateLimitError,
+  LbvTimeoutError,
+  extractApiError,
+  isUpstreamLimit,
+} from './errors';
 
 export interface Credentials {
   email: string;
@@ -27,6 +41,17 @@ export interface LbvHttpOptions {
   assumeLoggedIn?: boolean;
   /** Override the base site URL (tests). */
   baseUrl?: string;
+  /**
+   * Minimum spacing between requests to one host, shared by every client in
+   * this process. Defaults to LBV_MIN_REQUEST_INTERVAL_MS or 1500 ms.
+   */
+  minIntervalMs?: number;
+  /** Waits before each retry of a GET answered 429. [] disables retries. */
+  retryDelaysMs?: number[];
+  /** Injectable sleep, for tests. */
+  sleep?: (ms: number) => Promise<void>;
+  /** Abort one round trip after this long (default REQUEST_TIMEOUT_MS). */
+  requestTimeoutMs?: number;
 }
 
 interface RequestOptions {
@@ -40,6 +65,78 @@ interface RequestOptions {
   xhr?: boolean;
   /** Internal: prevents infinite auto re-login loops. */
   _isRetry?: boolean;
+}
+
+const realSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+// --- Process-wide pacing -------------------------------------------------------
+// withClient builds a fresh client per tool call, so the schedule lives at module
+// level: every client in this process shares one queue per host. Each request
+// reserves the next free slot, so concurrent tool calls are spaced out too.
+const nextSlotAt = new Map<string, number>();
+const lastDispatchAt = new Map<string, number>();
+
+async function pace(
+  url: string,
+  intervalMs: number,
+  sleep: (ms: number) => Promise<void>,
+): Promise<void> {
+  if (intervalMs <= 0) return;
+  const host = new URL(url).host;
+  const now = Date.now();
+  const slot = Math.max(now, nextSlotAt.get(host) ?? 0);
+  const wait = slot - now;
+  if (wait > MAX_PACING_WAIT_MS) {
+    throw new LbvRateLimitError(
+      new URL(url).pathname,
+      Math.ceil(wait / 1000),
+      `Too many La Belle Vie requests are queued on this server right now. Wait about ${Math.ceil(wait / 1000)} seconds, then make one call at a time.`,
+    );
+  }
+  nextSlotAt.set(host, slot + intervalMs);
+  if (wait > 0) await sleep(wait);
+  // An event-loop stall can wake several reservations at once. Re-check the
+  // time since the last dispatch after every sleep; the final check and the
+  // update below have no await between them, so no other continuation can
+  // dispatch in between and overdue requests are spaced out again.
+  let gap = (lastDispatchAt.get(host) ?? 0) + intervalMs - Date.now();
+  while (gap > 0) {
+    await sleep(gap);
+    gap = (lastDispatchAt.get(host) ?? 0) + intervalMs - Date.now();
+  }
+  lastDispatchAt.set(host, Date.now());
+}
+
+/** Test seam: forget the pacing schedule. */
+export function resetPacingForTests(): void {
+  nextSlotAt.clear();
+  lastDispatchAt.clear();
+}
+
+/** Parse Retry-After (seconds or HTTP date) into milliseconds, if present. */
+export function retryAfterMs(res: Response): number | undefined {
+  const raw = res.headers.get('retry-after');
+  if (!raw) return undefined;
+  const secs = Number(raw);
+  if (Number.isFinite(secs)) return Math.max(0, secs * 1000);
+  const at = Date.parse(raw);
+  return Number.isNaN(at) ? undefined : Math.max(0, at - Date.now());
+}
+
+/**
+ * A refusal from Cloudflare itself (bot challenge, firewall rule), as opposed
+ * to the site behind it. Every response carries `server: cloudflare`, so that
+ * header alone proves nothing: look for `cf-mitigated` or Cloudflare's own
+ * block/challenge page.
+ */
+async function isCloudflareBlock(res: Response): Promise<boolean> {
+  if (res.headers.has('cf-mitigated')) return true;
+  if (res.status !== 403 && res.status !== 503) return false;
+  if (!(res.headers.get('content-type') ?? '').includes('text/html')) return false;
+  const text = await res.clone().text().catch(() => '');
+  return /cf-error-details|Attention Required! \| Cloudflare|Just a moment\.\.\.|challenge-platform|cf-browser-verification/i.test(
+    text,
+  );
 }
 
 /** A 3xx is how this site answers a logged-out request on most endpoints. */
@@ -83,6 +180,10 @@ export class LbvHttp {
   private readonly baseUrl: string;
   private credentials?: Credentials;
   private loggedIn = false;
+  private readonly minIntervalMs: number;
+  private readonly retryDelaysMs: number[];
+  private readonly sleep: (ms: number) => Promise<void>;
+  private readonly requestTimeoutMs: number;
 
   constructor(opts: LbvHttpOptions = {}) {
     this.jar = opts.jar ?? new CookieJar();
@@ -90,6 +191,10 @@ export class LbvHttp {
     this.baseUrl = opts.baseUrl ?? BASE_URL;
     this.credentials = opts.credentials;
     this.loggedIn = opts.assumeLoggedIn ?? false;
+    this.minIntervalMs = opts.minIntervalMs ?? minRequestIntervalMs();
+    this.retryDelaysMs = opts.retryDelaysMs ?? DEFAULT_RATE_LIMIT_RETRY_DELAYS_MS;
+    this.sleep = opts.sleep ?? realSleep;
+    this.requestTimeoutMs = opts.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
   }
 
   hasCredentials(): boolean {
@@ -151,9 +256,7 @@ export class LbvHttp {
       headers.set('content-type', 'application/json; charset=UTF-8');
     }
 
-    await this.applyCookies(url, headers);
-    const res = await this.fetchImpl(url, { method, headers, body, redirect: 'manual' });
-    await this.storeCookies(url, res);
+    const res = await this.send(method, url, path, headers, body);
 
     const isAuthEndpoint = path.includes('/connexion');
     // Logged-out JSON and page endpoints redirect to `/` rather than answering
@@ -164,13 +267,72 @@ export class LbvHttp {
     if (looksUnauthenticated && !opts._isRetry && !isAuthEndpoint && this.credentials) {
       const relogged = await this.login().then(
         () => true,
-        () => false,
+        (err: unknown) => {
+          // Being rate-limited mid-login is not "bad credentials": surface it.
+          if (isUpstreamLimit(err)) throw err;
+          return false;
+        },
       );
       if (relogged) {
         return this.request(method, path, { ...opts, _isRetry: true });
       }
     }
     return res;
+  }
+
+  /**
+   * One paced round trip, retrying a 429 on GET after a short wait (at most
+   * retryDelaysMs.length times, each wait capped). Writes are never retried:
+   * a cart or favorites change must not be applied twice. A 429 that survives
+   * the retries, or a Cloudflare block, throws a typed error.
+   */
+  private async send(
+    method: string,
+    url: string,
+    path: string,
+    headers: Headers,
+    body: string | undefined,
+  ): Promise<Response> {
+    const retries = method === 'GET' ? this.retryDelaysMs : [];
+    for (let attempt = 0; ; attempt++) {
+      await this.applyCookies(url, headers);
+      // Nothing may be awaited between pacing and the fetch, or the recorded
+      // dispatch time drifts from the real one.
+      await pace(url, this.minIntervalMs, this.sleep);
+      let res: Response;
+      try {
+        res = await this.fetchImpl(url, {
+          method,
+          headers,
+          body,
+          redirect: 'manual',
+          // Bound every round trip, so a hung upstream cannot run a tool call
+          // past the route's time limit.
+          signal: AbortSignal.timeout(this.requestTimeoutMs),
+        });
+      } catch (err) {
+        if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+          throw new LbvTimeoutError(path, this.requestTimeoutMs);
+        }
+        throw err;
+      }
+      await this.storeCookies(url, res);
+
+      if (await isCloudflareBlock(res)) throw new LbvBlockedError(res.status, path);
+      if (res.status !== 429) return res;
+
+      const hinted = retryAfterMs(res);
+      await res.body?.cancel().catch(() => undefined);
+      const base = hinted ?? retries[attempt];
+      if (attempt >= retries.length || base === undefined || base > MAX_RETRY_DELAY_MS) {
+        throw new LbvRateLimitError(
+          path,
+          hinted !== undefined ? Math.max(1, Math.ceil(hinted / 1000)) : undefined,
+        );
+      }
+      // Jitter so parallel callers don't retry in lockstep.
+      await this.sleep(base + Math.floor(Math.random() * 500));
+    }
   }
 
   /** Log in via POST /connexion using the verified CSRF handshake. */
