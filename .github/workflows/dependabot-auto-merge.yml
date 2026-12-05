@@ -1,16 +1,16 @@
-# Auto-merge for Dependabot pull requests.
+# Dependabot PRs land on `dev` first, then auto-merge there once CI is green.
 #
-# THIS WORKFLOW IS ONLY SAFE ON A PROTECTED BRANCH. `gh pr merge --auto` waits
-# for required status checks — and when a branch has none, "waits for nothing"
-# means it merges immediately. The guard job skips auto-merge unless the base
-# branch reports at least one required status check.
+# 1. Security updates ignore `target-branch` and open against `main`; this
+#    workflow retargets every Dependabot PR to `dev`, so nothing reaches `main`
+#    without going through `dev` and the promotion workflow (deps-promote.yml).
+# 2. On `dev`, it enables auto-merge (squash) for every non-major update.
+#    GitHub then merges only when the required CI check is green and the PR has
+#    no conflicts. Majors are ignored in dependabot.yml; a security major that
+#    still shows up is left open for a person.
 #
-# Auto-merges:
-#   - production (and transitive) patch version updates
-#   - development patch or minor
-#   - verified single-package security *patches* (Dependabot omits update-type)
-# Leaves open: production minors, all majors, Action minors/majors, unverified
-# security groups.
+# Auto-merge is only safe on a protected branch: on a branch with no required
+# checks, "--auto" merges immediately. The guard reads both rulesets (which is
+# how this repo protects dev/main) and classic branch protection.
 name: Dependabot auto-merge
 
 on: pull_request
@@ -26,6 +26,11 @@ jobs:
     if: >-
       github.event.pull_request.user.login == 'dependabot[bot]' &&
       github.repository == 'McCANNParis/MCPServerLaBelleVie'
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      PR_URL: ${{ github.event.pull_request.html_url }}
+      BASE: ${{ github.event.pull_request.base.ref }}
     steps:
       - name: Dependabot metadata
         id: metadata
@@ -33,93 +38,39 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Check the base branch is protected
+      - name: Retarget to dev
+        if: env.BASE != 'dev'
+        run: |
+          set -euo pipefail
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" -f base=dev --jq '.base.ref'
+          echo "::notice::Retargeted from '${BASE}' to 'dev': dependency updates go through dev first."
+
+      - name: Check dev requires the CI check
         id: protection
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          BASE: ${{ github.event.pull_request.base.ref }}
         run: |
           set -uo pipefail
-          if ! branch=$(gh api "repos/${GITHUB_REPOSITORY}/branches/${BASE}" 2>&1); then
-            echo "protected=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::Could not read branch '${BASE}'. Auto-merge skipped."
-            exit 0
-          fi
-          protected=$(printf '%s' "$branch" | jq -r '.protected // false')
-          contexts=$(printf '%s' "$branch" | jq '.protection.required_status_checks.contexts // [] | length')
-          echo "branch '${BASE}': protected=${protected}, required status checks=${contexts}"
-          if [ "${contexts}" -ge 1 ]; then
+          rules=$(gh api "repos/${GITHUB_REPOSITORY}/rules/branches/dev" \
+            --jq '[.[] | select(.type == "required_status_checks")] | length' 2>/dev/null || echo 0)
+          classic=$(gh api "repos/${GITHUB_REPOSITORY}/branches/dev" \
+            --jq '.protection.required_status_checks.contexts // [] | length' 2>/dev/null || echo 0)
+          echo "dev: ruleset status-check rules=${rules}, classic required contexts=${classic}"
+          if [ "${rules}" -ge 1 ] || [ "${classic}" -ge 1 ]; then
             echo "protected=true" >> "$GITHUB_OUTPUT"
           else
             echo "protected=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::No required status checks on '${BASE}'. Auto-merge skipped."
-          fi
-
-      # Dependabot security PRs have empty update-type. Reconstruct a patch
-      # signal from title + branch + a single dependency name.
-      - name: Is this a security patch?
-        id: secpatch
-        if: steps.metadata.outputs.update-type == ''
-        env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          DEP_NAMES: ${{ steps.metadata.outputs.dependency-names }}
-        run: |
-          set -uo pipefail
-          verify() {
-            case "$DEP_NAMES" in
-              "" | *,*) return 1 ;;
-            esac
-            local esc re
-            esc=$(printf '%s' "$DEP_NAMES" | sed 's/[][\.*^$+?(){}|]/\\&/g')
-            re="^([^:]*: )?[Bb]ump ${esc} from ([0-9]+)\.([0-9]+)\.([0-9]+) to ([0-9]+)\.([0-9]+)\.([0-9]+)( in /[^ ]*)?$"
-            if [[ ! "$PR_TITLE" =~ $re ]]; then
-              return 1
-            fi
-            local fmaj fmin fpat tmaj tmin tpat
-            fmaj=$((10#${BASH_REMATCH[2]})); fmin=$((10#${BASH_REMATCH[3]})); fpat=$((10#${BASH_REMATCH[4]}))
-            tmaj=$((10#${BASH_REMATCH[5]})); tmin=$((10#${BASH_REMATCH[6]})); tpat=$((10#${BASH_REMATCH[7]}))
-            if [ "$tmaj" -ne "$fmaj" ] || [ "$tmin" -ne "$fmin" ] || [ "$tpat" -le "$fpat" ]; then
-              return 1
-            fi
-            case "$HEAD_REF" in
-              *-"${tmaj}.${tmin}.${tpat}") ;;
-              *) return 1 ;;
-            esac
-            return 0
-          }
-          if verify; then
-            echo "is_patch=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "is_patch=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::dev has no required status check. Auto-merge skipped."
           fi
 
       - name: Enable auto-merge
         if: >-
           steps.protection.outputs.protected == 'true' &&
-          (steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
-           (steps.metadata.outputs.dependency-type == 'direct:development' &&
-            steps.metadata.outputs.update-type == 'version-update:semver-minor') ||
-           steps.secpatch.outputs.is_patch == 'true')
+          steps.metadata.outputs.update-type != 'version-update:semver-major'
         run: gh pr merge --auto --squash "$PR_URL"
-        env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Explain a skipped merge
         if: >-
           steps.protection.outputs.protected == 'true' &&
-          !(steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
-            (steps.metadata.outputs.dependency-type == 'direct:development' &&
-             steps.metadata.outputs.update-type == 'version-update:semver-minor') ||
-            steps.secpatch.outputs.is_patch == 'true')
+          steps.metadata.outputs.update-type == 'version-update:semver-major'
         env:
-          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
-          DEPENDENCY_TYPE: ${{ steps.metadata.outputs.dependency-type }}
           DEPENDENCY_NAMES: ${{ steps.metadata.outputs.dependency-names }}
-        run: |
-          if [ -z "${UPDATE_TYPE}" ]; then
-            echo "::notice::Left open for manual review — security update on ${DEPENDENCY_TYPE} (${DEPENDENCY_NAMES}); could not verify a single-package patch bump."
-          else
-            echo "::notice::Left open for manual review — ${UPDATE_TYPE} on ${DEPENDENCY_TYPE} (${DEPENDENCY_NAMES})."
-          fi
+        run: echo "::notice::Left open for a person — major update of ${DEPENDENCY_NAMES}."

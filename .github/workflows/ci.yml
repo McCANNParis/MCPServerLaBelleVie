@@ -5,6 +5,9 @@ on:
     branches: [dev, main]
   pull_request:
     branches: [dev, main]
+  # Lets the promotion workflow run CI on a commit it moved with GITHUB_TOKEN:
+  # pushes and PRs made with that token never start workflows, dispatches do.
+  workflow_dispatch:
 
 # Cancel superseded runs on the same ref to save minutes.
 concurrency:
