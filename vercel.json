@@ -6,6 +6,9 @@
     },
     "app/connect/[code]/route.ts": {
       "maxDuration": 30
+    },
+    "app/api/canary/route.ts": {
+      "maxDuration": 60
     }
   }
 }

@@ -1,8 +1,6 @@
 import { CookieJar } from 'tough-cookie';
 import {
   BASE_URL,
-  CSRF_NAME_SALT,
-  CSRF_VALUE_SALT,
   DEFAULT_RATE_LIMIT_RETRY_DELAYS_MS,
   MAX_PACING_WAIT_MS,
   MAX_RETRY_DELAY_MS,
@@ -11,6 +9,7 @@ import {
   callBudgetMs,
   minRequestIntervalMs,
 } from './config';
+import { BUILT_IN_SALTS, type CsrfSalts, currentSalts, discoverSalts } from './csrf';
 import {
   LbvApiError,
   LbvAuthError,
@@ -188,13 +187,16 @@ export function parseCsrf(html: string): { csrfname: string; csrfvalue: string }
 }
 
 /** Append the static bundle salts to the raw hidden-input CSRF values. */
-export function saltCsrf(tokens: { csrfname: string; csrfvalue: string }): {
+export function saltCsrf(
+  tokens: { csrfname: string; csrfvalue: string },
+  salts: Pick<CsrfSalts, 'name' | 'value'> = BUILT_IN_SALTS,
+): {
   csrfname: string;
   csrfvalue: string;
 } {
   return {
-    csrfname: tokens.csrfname + CSRF_NAME_SALT,
-    csrfvalue: tokens.csrfvalue + CSRF_VALUE_SALT,
+    csrfname: tokens.csrfname + salts.name,
+    csrfvalue: tokens.csrfvalue + salts.value,
   };
 }
 
@@ -482,9 +484,25 @@ export class LbvHttp {
     // 1. Fetch a page to obtain a PHPSESSID and the current CSRF hidden inputs.
     const pageRes = await this.request('GET', '/', { xhr: false, _isRetry: true });
     const html = await pageRes.text();
-    const salted = saltCsrf(parseCsrf(html));
+    const tokens = parseCsrf(html);
+    const salts = currentSalts(html);
+    try {
+      await this.postLogin(c, saltCsrf(tokens, salts));
+    } catch (err) {
+      if (!(err instanceof LbvAuthError)) throw err;
+      // The salts may have changed with a site redeploy: look for them in the
+      // site's JS (at most once a day per process) and retry only if they differ.
+      // Bundle reads never start a login of their own (_isRetry).
+      const found = await discoverSalts(html, this.baseUrl + '/', (url) => this.getText(url, { _isRetry: true }));
+      // Another login in this process may have cached newer salts meanwhile.
+      const fresh = found ?? currentSalts(html);
+      if (fresh.name === salts.name && fresh.value === salts.value) throw err;
+      await this.postLogin(c, saltCsrf(tokens, fresh));
+    }
+  }
 
-    // 2. POST the login form. Success = 2xx and no `error` in the JSON body.
+  /** 2. POST the login form. Success = 2xx and no `error` in the JSON body. */
+  private async postLogin(c: Credentials, salted: { csrfname: string; csrfvalue: string }): Promise<void> {
     const res = await this.request('POST', '/connexion', {
       form: {
         email: c.email,
