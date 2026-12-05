@@ -1,3 +1,5 @@
+import { POSTAL_COVERAGE_TTL_SECONDS } from './config';
+import { isUpstreamLimit } from './errors';
 import { LbvHttp, type Credentials, type LbvHttpOptions } from './http';
 import {
   buildSearchUrl,
@@ -95,13 +97,23 @@ export interface ReorderResult {
   requested: OrderProduct[];
   added: { productId: string; name: string | null; quantity: number }[];
   failed: { productId: string; name: string | null; reason: string }[];
-  cart: Cart;
+  /**
+   * Items never sent because the site started rate-limiting: the reorder
+   * stopped instead of hammering it. Add them later with add_to_cart.
+   */
+  notAttempted: { productId: string; name: string | null; quantity: number }[];
+  /** Why the reorder stopped early; null when every item was attempted. */
+  stoppedReason: string | null;
+  /** The cart afterwards; null when the reorder stopped on a rate limit (not re-read). */
+  cart: Cart | null;
 }
 
 export interface ListFavoritesResult {
   lists: FavoriteListWithProducts[];
   /** True when more lists exist than MAX_FAVORITE_LISTS_EXPANDED. */
   truncated: boolean;
+  /** The lists not expanded (beyond the cap): ids, names and product ids only. */
+  unexpanded: FavoriteList[];
 }
 
 export interface AddToFavoritesResult {
@@ -135,6 +147,29 @@ export interface CheckoutSummary {
   /** Always false — this tool never places or pays for an order. */
   paymentExecuted: false;
   notes: string[];
+}
+
+// Postal coverage is public and changes rarely: reuse it across tool calls and
+// identities for an hour rather than spending a request each time.
+const coverageCache = new Map<string, { value: PostalCoverage; at: number }>();
+
+/** Test seam: drop cached postal coverage. */
+export function resetPostalCoverageCache(): void {
+  coverageCache.clear();
+}
+
+/**
+ * Await an optional lookup, falling back on ordinary failures but never on a
+ * rate limit or firewall block: those must reach the user, not be dressed up
+ * as "no slots" or "not served".
+ */
+async function softFail<T>(p: Promise<T>, fallback: T): Promise<T> {
+  try {
+    return await p;
+  } catch (err) {
+    if (isUpstreamLimit(err)) throw err;
+    return fallback;
+  }
 }
 
 function requireList(lists: FavoriteList[], listId: string): FavoriteList {
@@ -305,10 +340,15 @@ export class LbvClient {
 
   // --- Delivery / coverage ------------------------------------------------
   async getPostalCoverage(postalCode: string): Promise<PostalCoverage> {
+    const key = postalCode.trim();
+    const hit = coverageCache.get(key);
+    if (hit && Date.now() - hit.at < POSTAL_COVERAGE_TTL_SECONDS * 1000) return hit.value;
     const json = await this.http.getJson<Record<string, unknown>>(buildPostalInfoPath(postalCode), {
       xhr: false,
     });
-    return parsePostalCoverage(json);
+    const value = parsePostalCoverage(json);
+    coverageCache.set(key, { value, at: Date.now() });
+    return value;
   }
 
   async getSlots(postalCode: string, addressId?: string | number): Promise<SlotsResult> {
@@ -370,11 +410,24 @@ export class LbvClient {
     const requested = await this.getOrderProducts(orderId);
     const added: ReorderResult['added'] = [];
     const failed: ReorderResult['failed'] = [];
+    const notAttempted: ReorderResult['notAttempted'] = [];
+    let stoppedReason: string | null = null;
     for (const item of requested) {
+      const entry = { productId: item.productId, name: item.name, quantity: item.quantity };
+      if (stoppedReason) {
+        notAttempted.push(entry);
+        continue;
+      }
       try {
         await this.addToCart(item.productId, item.quantity);
-        added.push({ productId: item.productId, name: item.name, quantity: item.quantity });
+        added.push(entry);
       } catch (err) {
+        if (isUpstreamLimit(err)) {
+          // Stop rather than fire every remaining add into a 429.
+          stoppedReason = err.message;
+          notAttempted.push(entry);
+          continue;
+        }
         failed.push({
           productId: item.productId,
           name: item.name,
@@ -382,7 +435,8 @@ export class LbvClient {
         });
       }
     }
-    return { orderId: String(orderId), requested, added, failed, cart: await this.getCart() };
+    const cart = stoppedReason ? null : await this.getCart();
+    return { orderId: String(orderId), requested, added, failed, notAttempted, stoppedReason, cart };
   }
 
   // --- Favorites lists (auth-required) ------------------------------------
@@ -407,7 +461,8 @@ export class LbvClient {
     for (const list of expanded) {
       out.push({ ...list, products: await this.getFavoriteListProducts(list.id) });
     }
-    return { lists: out, truncated: selected.length > expanded.length };
+    const unexpanded = selected.slice(MAX_FAVORITE_LISTS_EXPANDED);
+    return { lists: out, truncated: unexpanded.length > 0, unexpanded };
   }
 
   async createFavoriteList(name: string): Promise<FavoriteList> {
@@ -512,21 +567,21 @@ export class LbvClient {
     const cart = await this.getCart();
     if (cart.itemCount === 0) notes.push('The cart is empty — add products before checking out.');
 
-    const coverage = await this.getPostalCoverage(postalCode).catch(() => ({
+    const coverage = await softFail<PostalCoverage>(this.getPostalCoverage(postalCode), {
       covered: false,
       cityName: null,
       postalCode,
       shippingFee: null,
       freeShippingFrom: null,
       paidShippingFrom: null,
-    }));
+    });
     if (!coverage.covered) notes.push(`Postal code ${postalCode} does not appear to be served.`);
 
-    const slotsResult = await this.getSlots(postalCode).catch(() => ({
+    const slotsResult = await softFail<SlotsResult>(this.getSlots(postalCode), {
       slots: [],
       deliveryWarning: null,
       infos: null,
-    }));
+    });
     if (slotsResult.deliveryWarning) notes.push(String(slotsResult.deliveryWarning));
 
     const chosen =
@@ -543,7 +598,7 @@ export class LbvClient {
         }
       : null;
 
-    const stockWarnings = await this.checkStocks().catch(() => null);
+    const stockWarnings = await softFail<unknown>(this.checkStocks(), null);
 
     notes.push('Payment is not automated: review and pay for the order yourself on labellevie.com.');
 

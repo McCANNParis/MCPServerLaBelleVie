@@ -20,7 +20,7 @@ export const FAVORITES_API_PATH = '/favorites-lists';
 /** Name given to the list created when the account has none. */
 export const DEFAULT_FAVORITE_LIST_NAME = 'Mes favoris';
 /** list_favorites expands at most this many lists per call. */
-export const MAX_FAVORITE_LISTS_EXPANDED = 10;
+export const MAX_FAVORITE_LISTS_EXPANDED = 5;
 
 function segment(v: string | number): string {
   return encodeURIComponent(String(v));

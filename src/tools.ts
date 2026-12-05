@@ -5,7 +5,13 @@ import { deleteConnection, getConnection, hasConnection } from './connections';
 import { hasCredKey } from './crypto';
 import { identityFor } from './identity';
 import { LINK_CODE_TTL_SECONDS } from './lbv/config';
-import { LbvApiError, LbvAuthError, LbvNotAuthenticatedError } from './lbv/errors';
+import {
+  LbvApiError,
+  LbvAuthError,
+  LbvBlockedError,
+  LbvNotAuthenticatedError,
+  LbvRateLimitError,
+} from './lbv/errors';
 import { createLinkCode } from './links';
 import { withClient } from './runtime';
 import { getSessionStore, sessionKeyFor } from './session';
@@ -28,6 +34,8 @@ async function runTool(
     return await body();
   } catch (err) {
     if (err instanceof LbvNotAuthenticatedError) return notConnected();
+    // Already worded for the model (wait, don't loop); no status prefix needed.
+    if (err instanceof LbvRateLimitError || err instanceof LbvBlockedError) return fail(err.message);
     if (err instanceof LbvAuthError) return fail(`Login failed: ${err.message}`);
     if (err instanceof LbvApiError) return fail(`La Belle Vie API error (${err.status}): ${err.message}`);
     return fail(err instanceof Error ? err.message : String(err));
@@ -82,6 +90,16 @@ function originOf(ctx: ServerContext): string {
  * Register every La Belle Vie tool on the MCP server. There is intentionally
  * no tool that places or pays for an order — automation stops at a ready cart.
  */
+/**
+ * Sent to clients at initialize. La Belle Vie rate-limits tightly (about one
+ * request every few seconds per client IP), so the model is asked to keep
+ * calls few and sequential.
+ */
+export const SERVER_INSTRUCTIONS =
+  'La Belle Vie limits how fast it can be called (roughly one request every few seconds). ' +
+  'Prefer one targeted call over several, call tools one at a time rather than in parallel, and reuse results you already have. ' +
+  'If a tool reports rate limiting, wait the suggested time before the next La Belle Vie call and do not retry in a loop.';
+
 export function registerTools(server: McpServer): void {
   server.registerTool(
     'search_products',
@@ -361,7 +379,7 @@ export function registerTools(server: McpServer): void {
     {
       title: 'Reorder a past order',
       description:
-        'Add every product from a past order into the current basket (requires a connected account). Use list_recent_orders to find an order id, and get_order_products to preview its items first. Does not place or pay for the order.',
+        'Add every product from a past order into the current basket (requires a connected account). Use list_recent_orders to find an order id, and get_order_products to preview its items first. Sends one request per product; if the site starts rate-limiting it stops and returns the products not added yet. Does not place or pay for the order.',
       inputSchema: z.object({ orderId: z.string().describe('Order id from list_recent_orders') }),
     },
     async ({ orderId }, ctx) => {
@@ -371,7 +389,11 @@ export function registerTools(server: McpServer): void {
         const text =
           `Reordered order ${orderId}: added ${result.added.length}/${result.requested.length} product(s)` +
           (result.failed.length ? `, ${result.failed.length} failed` : '') +
-          `. Cart subtotal ${euro(result.cart.subtotal)}.`;
+          (result.cart ? `. Cart subtotal ${euro(result.cart.subtotal)}.` : '.') +
+          (result.stoppedReason
+            ? `\nStopped early, ${result.notAttempted.length} product(s) not added yet: ${result.stoppedReason}` +
+              `\nNot added: ${result.notAttempted.map((p) => `${p.name ?? p.productId} (id ${p.productId}, qty ${p.quantity})`).join('; ')}`
+            : '');
         return ok(text, { ...result });
       });
     },
@@ -419,7 +441,7 @@ export function registerTools(server: McpServer): void {
     {
       title: 'List favorites lists',
       description:
-        "List the account's favorites lists (the site's \"listes favoris\") with their products: id, name, price, unit and availability (requires a connected account). Recurring-purchase shortcut: pass product ids to add_to_cart. Pass listId to expand a single list.",
+        "List the account's favorites lists (the site's \"listes favoris\") with their products: id, name, price, unit and availability (requires a connected account). Recurring-purchase shortcut: pass product ids to add_to_cart. Expands at most 5 lists per call (the rest are listed by name; pass listId to expand one), since each list costs a request to a rate-limited site.",
       inputSchema: z.object({
         listId: z.string().min(1).optional().describe('Only this favorites list (id from a previous call)'),
       }),
@@ -435,7 +457,12 @@ export function registerTools(server: McpServer): void {
         const text =
           `${result.lists.length} favorites list(s).\n` +
           (sections.join('\n\n') || '(none) — add_to_favorites creates one.') +
-          (result.truncated ? '\n(More lists exist; pass listId to expand a specific one.)' : '');
+          (result.truncated
+            ? '\nOther lists (pass listId to see their products): ' +
+              result.unexpanded
+                .map((l) => `${l.name} (id ${l.id}, ${l.productIds.length} product(s))`)
+                .join('; ')
+            : '');
         return ok(text, {
           lists: result.lists.map((l) => ({
             id: l.id,
@@ -445,6 +472,12 @@ export function registerTools(server: McpServer): void {
             products: l.products,
           })),
           truncated: result.truncated,
+          unexpanded: result.unexpanded.map((l) => ({
+            id: l.id,
+            name: l.name,
+            type: l.type,
+            productCount: l.productIds.length,
+          })),
         });
       });
     },

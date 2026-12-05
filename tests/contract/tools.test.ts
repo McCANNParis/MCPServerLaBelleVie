@@ -42,7 +42,7 @@ const { fakeClient } = vi.hoisted(() => {
           { productId: '424242', name: 'Produit retiré', quantity: 2, price: null, unit: null, available: false },
         ],
       }),
-      listFavorites: async () => ({ lists: [{ ...favoriteList, products: [favoriteProduct] }], truncated: false }),
+      listFavorites: async () => ({ lists: [{ ...favoriteList, products: [favoriteProduct] }], truncated: false, unexpanded: [] }),
       addToFavorites: async (productId: string) => ({
         productId,
         list: favoriteList,

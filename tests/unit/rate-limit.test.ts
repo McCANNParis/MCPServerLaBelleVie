@@ -1,0 +1,257 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { LbvClient, resetPostalCoverageCache } from '../../src/lbv/client';
+import {
+  LbvApiError,
+  LbvBlockedError,
+  LbvRateLimitError,
+  summarizeText,
+} from '../../src/lbv/errors';
+import { LbvHttp, resetPacingForTests, retryAfterMs } from '../../src/lbv/http';
+
+/** The exact page La Belle Vie's nginx served on 429 during the Dec 2026 probes. */
+const NGINX_429 = `<html>
+<head><title>429 Too Many Requests</title></head>
+<body>
+<center><h1>429 Too Many Requests</h1></center>
+<hr><center>nginx/1.24.0 (Ubuntu)</center>
+</body>
+</html>
+<!-- a padding to disable MSIE and Chrome friendly error page -->
+<!-- a padding to disable MSIE and Chrome friendly error page -->`;
+
+const tooMany = (headers: Record<string, string> = {}) =>
+  new Response(NGINX_429, { status: 429, headers: { 'content-type': 'text/html', ...headers } });
+const json = (body: unknown) =>
+  new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+
+interface Call {
+  method: string;
+  path: string;
+}
+
+/** Fake fetch answering from a queue (last entry repeats); records method + path. */
+function queuedFetch(calls: Call[], responses: (() => Response)[]) {
+  let i = 0;
+  return (async (input: string | URL | Request, init?: RequestInit) => {
+    calls.push({ method: (init?.method ?? 'GET').toUpperCase(), path: new URL(String(input)).pathname });
+    const next = responses[Math.min(i, responses.length - 1)];
+    i += 1;
+    return next();
+  }) as typeof fetch;
+}
+
+function recordingSleep(waits: number[]) {
+  return async (ms: number) => {
+    waits.push(ms);
+  };
+}
+
+afterEach(() => {
+  resetPacingForTests();
+  resetPostalCoverageCache();
+});
+
+describe('summarizeText', () => {
+  it('reduces an nginx error page to its title', () => {
+    expect(summarizeText(NGINX_429)).toBe('429 Too Many Requests');
+  });
+
+  it('caps plain text', () => {
+    const out = summarizeText('x'.repeat(500))!;
+    expect(out.length).toBeLessThanOrEqual(121);
+  });
+});
+
+describe('retryAfterMs', () => {
+  it('reads seconds and ignores a missing header', () => {
+    expect(retryAfterMs(new Response('', { status: 429, headers: { 'retry-after': '4' } }))).toBe(4000);
+    expect(retryAfterMs(new Response('', { status: 429 }))).toBeUndefined();
+  });
+});
+
+describe('429 handling', () => {
+  it('retries a GET after a short wait, then succeeds', async () => {
+    const calls: Call[] = [];
+    const waits: number[] = [];
+    const http = new LbvHttp({
+      fetchImpl: queuedFetch(calls, [tooMany, () => json({ ok: true })]),
+      retryDelaysMs: [3000],
+      sleep: recordingSleep(waits),
+    });
+    await expect(http.getJson('/api/panier')).resolves.toEqual({ ok: true });
+    expect(calls).toHaveLength(2);
+    expect(waits).toHaveLength(1);
+    expect(waits[0]).toBeGreaterThanOrEqual(3000);
+    expect(waits[0]).toBeLessThan(3500);
+  });
+
+  it('honors Retry-After when it is given', async () => {
+    const waits: number[] = [];
+    const http = new LbvHttp({
+      fetchImpl: queuedFetch([], [() => tooMany({ 'retry-after': '2' }), () => json({})]),
+      retryDelaysMs: [9000],
+      sleep: recordingSleep(waits),
+    });
+    await http.getJson('/api/panier');
+    expect(waits[0]).toBeGreaterThanOrEqual(2000);
+    expect(waits[0]).toBeLessThan(2500);
+  });
+
+  it('gives up after the configured retries with a clean, typed error', async () => {
+    const calls: Call[] = [];
+    const http = new LbvHttp({
+      fetchImpl: queuedFetch(calls, [tooMany]),
+      retryDelaysMs: [1, 1],
+      sleep: recordingSleep([]),
+    });
+    const err = await http.getJson('/api/panier').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(LbvRateLimitError);
+    expect(calls).toHaveLength(3);
+    const message = (err as Error).message;
+    expect(message).toContain('rate-limiting');
+    expect(message).toContain('Wait about 30 seconds');
+    expect(message).not.toContain('<');
+  });
+
+  it('does not wait for a Retry-After longer than the cap', async () => {
+    const calls: Call[] = [];
+    const http = new LbvHttp({
+      fetchImpl: queuedFetch(calls, [() => tooMany({ 'retry-after': '120' })]),
+      retryDelaysMs: [1000],
+      sleep: recordingSleep([]),
+    });
+    const err = await http.getJson('/api/panier').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(LbvRateLimitError);
+    expect((err as LbvRateLimitError).retryAfterSeconds).toBe(120);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('never retries a write', async () => {
+    const calls: Call[] = [];
+    const http = new LbvHttp({
+      fetchImpl: queuedFetch(calls, [tooMany, () => json({})]),
+      retryDelaysMs: [1, 1],
+      sleep: recordingSleep([]),
+    });
+    await expect(http.postJson('/api/panier', { product_id: 1 })).rejects.toBeInstanceOf(LbvRateLimitError);
+    expect(calls).toEqual([{ method: 'POST', path: '/api/panier' }]);
+  });
+
+  it('surfaces a 429 hit during re-login instead of a CSRF/login error', async () => {
+    const calls: Call[] = [];
+    const http = new LbvHttp({
+      fetchImpl: queuedFetch(calls, [
+        () => new Response('', { status: 302, headers: { location: 'https://www.labellevie.com/' } }),
+        tooMany,
+      ]),
+      credentials: { email: 'a@example.com', password: 'x' },
+      retryDelaysMs: [],
+      sleep: recordingSleep([]),
+    });
+    await expect(http.getJson('/api/fullprofile')).rejects.toBeInstanceOf(LbvRateLimitError);
+    expect(calls.map((c) => c.path)).toEqual(['/api/fullprofile', '/']);
+  });
+
+  it('keeps non-429 upstream HTML out of API error messages', async () => {
+    const http = new LbvHttp({
+      fetchImpl: queuedFetch([], [() => new Response('<html><head><title>502 Bad Gateway</title></head></html>', { status: 502 })]),
+    });
+    const err = await http.getJson('/api/panier').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(LbvApiError);
+    expect((err as Error).message).toBe('La Belle Vie API 502 on /api/panier: 502 Bad Gateway');
+  });
+});
+
+describe('Cloudflare blocks', () => {
+  it('reports a cf-mitigated challenge as blocked and never re-logs in', async () => {
+    const calls: Call[] = [];
+    const http = new LbvHttp({
+      fetchImpl: queuedFetch(calls, [
+        () => new Response('<html>Just a moment...</html>', {
+          status: 403,
+          headers: { 'content-type': 'text/html', 'cf-mitigated': 'challenge' },
+        }),
+      ]),
+      credentials: { email: 'a@example.com', password: 'x' },
+    });
+    await expect(http.getJson('/api/fullprofile')).rejects.toBeInstanceOf(LbvBlockedError);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('still treats an ordinary origin 403 as logged out', async () => {
+    const calls: Call[] = [];
+    const http = new LbvHttp({
+      fetchImpl: queuedFetch(calls, [
+        () => new Response('{"error":"forbidden"}', { status: 403, headers: { 'content-type': 'application/json' } }),
+        () => new Response('<form></form>', { status: 200, headers: { 'content-type': 'text/html' } }),
+      ]),
+      credentials: { email: 'a@example.com', password: 'x' },
+    });
+    await expect(http.getJson('/api/fullprofile')).rejects.toBeInstanceOf(LbvApiError);
+    expect(calls.map((c) => c.path)).toEqual(['/api/fullprofile', '/']);
+  });
+});
+
+describe('pacing', () => {
+  it('spaces requests to one host, across separate clients', async () => {
+    const waits: number[] = [];
+    const opts = { minIntervalMs: 1000, sleep: recordingSleep(waits), retryDelaysMs: [] };
+    const a = new LbvHttp({ ...opts, fetchImpl: queuedFetch([], [() => json({})]) });
+    const b = new LbvHttp({ ...opts, fetchImpl: queuedFetch([], [() => json({})]) });
+    await a.getJson('/api/panier');
+    await b.getJson('/api/panier');
+    await a.getJson('/api/panier');
+    expect(waits).toHaveLength(2);
+    expect(waits[1]).toBeGreaterThan(waits[0]);
+    expect(waits[1]).toBeLessThanOrEqual(2000);
+  });
+
+  it('fails fast instead of queuing far into the future', async () => {
+    const opts = { minIntervalMs: 15_000, sleep: async () => {}, retryDelaysMs: [] };
+    const http = new LbvHttp({ ...opts, fetchImpl: queuedFetch([], [() => json({})]) });
+    await http.getJson('/a');
+    await http.getJson('/b');
+    await expect(http.getJson('/c')).rejects.toBeInstanceOf(LbvRateLimitError);
+  });
+});
+
+describe('LbvClient under rate limiting', () => {
+  const cartJson = { products: [], price: 0, products_count: 0 };
+
+  it('prepareCheckout reports a rate limit instead of "postal code not served"', async () => {
+    const client = new LbvClient({
+      fetchImpl: queuedFetch([], [() => json(cartJson), tooMany]),
+      retryDelaysMs: [],
+    });
+    await expect(client.prepareCheckout('75011')).rejects.toBeInstanceOf(LbvRateLimitError);
+  });
+
+  it('reorder stops at the first 429 and lists what was not added', async () => {
+    const calls: Call[] = [];
+    const order = {
+      id: 1,
+      products: [1, 2, 3].map((n) => ({ product_id: n, quantity: 1, product: { id: n, name: `P${n}` } })),
+    };
+    const client = new LbvClient({
+      fetchImpl: queuedFetch(calls, [() => json(order), () => json(cartJson), tooMany]),
+      assumeLoggedIn: true,
+      credentials: { email: 'a@example.com', password: 'x' },
+      retryDelaysMs: [],
+    });
+    const result = await client.reorder('1');
+    expect(result.added.map((a) => a.productId)).toEqual(['1']);
+    expect(result.notAttempted.map((a) => a.productId)).toEqual(['2', '3']);
+    expect(result.stoppedReason).toContain('rate-limiting');
+    expect(result.cart).toBeNull();
+    // order + 2 adds; no further adds and no cart re-read after the 429.
+    expect(calls).toHaveLength(3);
+  });
+
+  it('caches postal coverage across clients', async () => {
+    const calls: Call[] = [];
+    const fetchImpl = queuedFetch(calls, [() => json({ city_name: 'Paris', is_covered: true })]);
+    await new LbvClient({ fetchImpl }).getPostalCoverage('75011');
+    await new LbvClient({ fetchImpl }).getPostalCoverage('75011');
+    expect(calls).toHaveLength(1);
+  });
+});
