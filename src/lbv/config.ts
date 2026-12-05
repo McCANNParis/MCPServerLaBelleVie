@@ -69,6 +69,9 @@ export const DEFAULT_RATE_LIMIT_RETRY_DELAYS_MS = [3000, 6000];
 /** Never wait longer than this for one retry, even if Retry-After asks for more. */
 export const MAX_RETRY_DELAY_MS = 10_000;
 
+/** One upstream round trip is aborted after this long, so a hung request cannot outlive the route. */
+export const REQUEST_TIMEOUT_MS = 15_000;
+
 /** How long a postal code's coverage info is reused before re-asking the site. */
 export const POSTAL_COVERAGE_TTL_SECONDS = 60 * 60; // 1 hour
 

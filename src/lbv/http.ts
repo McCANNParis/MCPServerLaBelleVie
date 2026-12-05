@@ -6,6 +6,7 @@ import {
   DEFAULT_RATE_LIMIT_RETRY_DELAYS_MS,
   MAX_PACING_WAIT_MS,
   MAX_RETRY_DELAY_MS,
+  REQUEST_TIMEOUT_MS,
   USER_AGENT,
   minRequestIntervalMs,
 } from './config';
@@ -15,6 +16,7 @@ import {
   LbvBlockedError,
   LbvNotAuthenticatedError,
   LbvRateLimitError,
+  LbvTimeoutError,
   extractApiError,
   isUpstreamLimit,
 } from './errors';
@@ -48,6 +50,8 @@ export interface LbvHttpOptions {
   retryDelaysMs?: number[];
   /** Injectable sleep, for tests. */
   sleep?: (ms: number) => Promise<void>;
+  /** Abort one round trip after this long (default REQUEST_TIMEOUT_MS). */
+  requestTimeoutMs?: number;
 }
 
 interface RequestOptions {
@@ -92,10 +96,14 @@ async function pace(
   nextSlotAt.set(host, slot + intervalMs);
   if (wait > 0) await sleep(wait);
   // An event-loop stall can wake several reservations at once. Re-check the
-  // real time since the last dispatch; the check and the update below run in
-  // one synchronous step, so overdue continuations are spaced out again.
-  const gap = (lastDispatchAt.get(host) ?? 0) + intervalMs - Date.now();
-  if (gap > 0) await sleep(gap);
+  // time since the last dispatch after every sleep; the final check and the
+  // update below have no await between them, so no other continuation can
+  // dispatch in between and overdue requests are spaced out again.
+  let gap = (lastDispatchAt.get(host) ?? 0) + intervalMs - Date.now();
+  while (gap > 0) {
+    await sleep(gap);
+    gap = (lastDispatchAt.get(host) ?? 0) + intervalMs - Date.now();
+  }
   lastDispatchAt.set(host, Date.now());
 }
 
@@ -175,6 +183,7 @@ export class LbvHttp {
   private readonly minIntervalMs: number;
   private readonly retryDelaysMs: number[];
   private readonly sleep: (ms: number) => Promise<void>;
+  private readonly requestTimeoutMs: number;
 
   constructor(opts: LbvHttpOptions = {}) {
     this.jar = opts.jar ?? new CookieJar();
@@ -185,6 +194,7 @@ export class LbvHttp {
     this.minIntervalMs = opts.minIntervalMs ?? minRequestIntervalMs();
     this.retryDelaysMs = opts.retryDelaysMs ?? DEFAULT_RATE_LIMIT_RETRY_DELAYS_MS;
     this.sleep = opts.sleep ?? realSleep;
+    this.requestTimeoutMs = opts.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
   }
 
   hasCredentials(): boolean {
@@ -289,7 +299,23 @@ export class LbvHttp {
       // Nothing may be awaited between pacing and the fetch, or the recorded
       // dispatch time drifts from the real one.
       await pace(url, this.minIntervalMs, this.sleep);
-      const res = await this.fetchImpl(url, { method, headers, body, redirect: 'manual' });
+      let res: Response;
+      try {
+        res = await this.fetchImpl(url, {
+          method,
+          headers,
+          body,
+          redirect: 'manual',
+          // Bound every round trip, so a hung upstream cannot run a tool call
+          // past the route's time limit.
+          signal: AbortSignal.timeout(this.requestTimeoutMs),
+        });
+      } catch (err) {
+        if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+          throw new LbvTimeoutError(path, this.requestTimeoutMs);
+        }
+        throw err;
+      }
       await this.storeCookies(url, res);
 
       if (await isCloudflareBlock(res)) throw new LbvBlockedError(res.status, path);

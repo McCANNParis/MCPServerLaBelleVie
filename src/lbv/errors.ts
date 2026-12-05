@@ -64,6 +64,17 @@ export class LbvBlockedError extends Error {
   }
 }
 
+/** Thrown when La Belle Vie does not answer one request within the timeout. */
+export class LbvTimeoutError extends Error {
+  constructor(
+    readonly path: string,
+    readonly timeoutMs: number,
+  ) {
+    super(`La Belle Vie did not answer ${path} within ${Math.round(timeoutMs / 1000)} s. Try again in a moment.`);
+    this.name = 'LbvTimeoutError';
+  }
+}
+
 /** True for errors that mean "the site is limiting us", which callers must not hide. */
 export function isUpstreamLimit(err: unknown): err is LbvRateLimitError | LbvBlockedError {
   return err instanceof LbvRateLimitError || err instanceof LbvBlockedError;

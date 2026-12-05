@@ -4,6 +4,7 @@ import {
   LbvApiError,
   LbvBlockedError,
   LbvRateLimitError,
+  LbvTimeoutError,
   summarizeText,
 } from '../../src/lbv/errors';
 import { LbvHttp, resetPacingForTests, retryAfterMs } from '../../src/lbv/http';
@@ -215,22 +216,35 @@ describe('pacing', () => {
   it('keeps the spacing when an event-loop stall wakes several requests at once', async () => {
     const times: number[] = [];
     const http = new LbvHttp({ minIntervalMs: 40, retryDelaysMs: [], fetchImpl: timedFetch(times) });
-    const pending = [http.getJson('/a'), http.getJson('/b'), http.getJson('/c')];
-    // Block the event loop past both reserved slots.
-    const until = Date.now() + 120;
+    const pending = ['/a', '/b', '/c', '/d'].map((p) => http.getJson(p));
+    // Let every request reserve its slot, then block the event loop past the last one.
+    await new Promise((r) => setTimeout(r, 5));
+    const until = Date.now() + 200;
     while (Date.now() < until) {
       /* stall */
     }
     await Promise.all(pending);
-    expect(times[1] - times[0]).toBeGreaterThanOrEqual(35);
-    expect(times[2] - times[1]).toBeGreaterThanOrEqual(35);
+    expect(times).toHaveLength(4);
+    for (let i = 1; i < times.length; i += 1) {
+      expect(times[i] - times[i - 1]).toBeGreaterThanOrEqual(35);
+    }
+  });
+
+  it('turns a hung request into a timeout error', async () => {
+    const hanging = ((_: unknown, init?: RequestInit) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal!.reason));
+      })) as unknown as typeof fetch;
+    const http = new LbvHttp({ retryDelaysMs: [], requestTimeoutMs: 30, fetchImpl: hanging });
+    await expect(http.getJson('/slow')).rejects.toBeInstanceOf(LbvTimeoutError);
   });
 
   it('fails fast instead of queuing far into the future', async () => {
-    const opts = { minIntervalMs: 15_000, sleep: async () => {}, retryDelaysMs: [] };
+    // A sleep that never ends keeps /b parked on its reserved slot.
+    const opts = { minIntervalMs: 15_000, sleep: () => new Promise<void>(() => {}), retryDelaysMs: [] };
     const http = new LbvHttp({ ...opts, fetchImpl: queuedFetch([], [() => json({})]) });
     await http.getJson('/a');
-    await http.getJson('/b');
+    void http.getJson('/b');
     await expect(http.getJson('/c')).rejects.toBeInstanceOf(LbvRateLimitError);
   });
 });

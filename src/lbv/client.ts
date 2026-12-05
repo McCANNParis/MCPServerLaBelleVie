@@ -106,8 +106,10 @@ export interface ReorderResult {
   notAttempted: { productId: string; name: string | null; quantity: number }[];
   /** Why the reorder stopped early; null when every item was attempted. */
   stoppedReason: string | null;
-  /** The cart afterwards; null when it was not re-read (stopped early) or that read failed. */
+  /** The cart afterwards; null when it was not re-read (stopped early, out of time) or that read failed. */
   cart: Cart | null;
+  /** The upstream-limit message when the final cart read was refused (wait before view_cart); else null. */
+  cartNote: string | null;
 }
 
 export interface ListFavoritesResult {
@@ -445,9 +447,19 @@ export class LbvClient {
         });
       }
     }
-    // Never lose the per-item results to a failed final read.
-    const cart = stoppedReason ? null : await this.getCart().catch(() => null);
-    return { orderId: String(orderId), requested, added, failed, notAttempted, stoppedReason, cart };
+    // Never lose the per-item results to a failed final read, and only start
+    // that read while the time budget still leaves room to finish it.
+    let cart: Cart | null = null;
+    let cartNote: string | null = null;
+    if (!stoppedReason && Date.now() - started <= budget) {
+      try {
+        cart = await this.getCart();
+      } catch (err) {
+        // Keep the site's cooldown instruction when it is what stopped the read.
+        if (isUpstreamLimit(err)) cartNote = err.message;
+      }
+    }
+    return { orderId: String(orderId), requested, added, failed, notAttempted, stoppedReason, cart, cartNote };
   }
 
   // --- Favorites lists (auth-required) ------------------------------------
