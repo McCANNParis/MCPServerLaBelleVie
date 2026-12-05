@@ -18,6 +18,7 @@ dist/
 coverage/
 
 # misc
+.lbv-live/
 *.log
 .DS_Store
 

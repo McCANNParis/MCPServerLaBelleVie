@@ -13,10 +13,16 @@ summary (CodeRabbit's "Merge Risk", Socket's scores) is an input, not the verdic
 ```bash
 R=McCANNParis/MCPServerLaBelleVie; N=<pr number>
 gh api repos/$R/pulls/$N --jq '{base: .base.ref, head: .head.ref, author: .user.login, mergeable, mergeable_state, additions, deletions}'
-gh api "repos/$R/pulls/$N/files?per_page=100" --jq '.[] | "\(.status) \(.filename) +\(.additions) -\(.deletions)"'
-gh api repos/$R/commits/$(gh api repos/$R/pulls/$N --jq .head.sha)/check-runs --jq '.check_runs[] | "\(.name): \(.conclusion // .status)"'
-gh api "repos/$R/pulls/$N/comments?per_page=100" --jq '.[] | "\(.user.login) \(.path):\(.line) \(.body[:200])"'
+gh api --paginate "repos/$R/pulls/$N/files?per_page=100" --jq '.[] | "\(.status) \(.filename) +\(.additions) -\(.deletions)"'
+gh api --paginate "repos/$R/commits/$(gh api repos/$R/pulls/$N --jq .head.sha)/check-runs?per_page=100" --jq '.check_runs[] | "\(.name): \(.conclusion // .status)"'
+# Review threads with their resolution state and full first comment:
+gh api graphql -F owner=McCANNParis -F name=MCPServerLaBelleVie -F n=$N -f query='
+  query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n){
+    reviewThreads(first:100){nodes{isResolved path line comments(first:1){nodes{author{login} body}}}}}}}' \
+  --jq '.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved|not) | "\(.path):\(.line) \(.comments.nodes[0].author.login)\n\(.comments.nodes[0].body)\n"'
 ```
+
+Read each unresolved thread in full: severity labels (critical, major, security) can sit anywhere in the body.
 
 Required check: `Lint · Typecheck · Test · Build`. Also look at `Socket Security: *` and `CodeRabbit`.
 Check whether another open PR touches the same files (overlap means a conflict for whoever lands second).

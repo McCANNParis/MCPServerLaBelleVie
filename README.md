@@ -200,7 +200,8 @@ account-connect flow will work). It never returns secrets.
 ## Environment variables
 
 Server variables go in the **Vercel project**; `LBV_EMAIL`/`LBV_PASSWORD` live only in your local
-`.env.local` (gitignored) for `verify-auth` / integration tests:
+`.env.local` (gitignored) for `verify-auth` / `capture-fixtures`. The integration tests read only the shell
+environment, so export them first (`set -a; . ./.env.local; set +a`):
 
 | Variable | Purpose |
 |---|---|

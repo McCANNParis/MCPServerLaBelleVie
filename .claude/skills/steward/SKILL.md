@@ -15,7 +15,7 @@ description: Conventions for driving a pull request in this repo to mergeable (b
 ## Checks
 
 - Required: `Lint · Typecheck · Test · Build` (`.github/workflows/ci.yml`, Node 24). Locally, run
-  `npm run lint && npm run typecheck && npm test && npm run build` (on a machine with Node 22 default,
+  `npm run lint && npm run typecheck && npm test && npm run build:cli && npm run build` (on a machine with Node 22 default,
   use Node 24 first).
 - Socket Security runs on every PR; a failed alert blocks promotion to `main`.
 - CodeRabbit reviews PRs from people into `dev` and `main`. It skips `dependabot[bot]` and

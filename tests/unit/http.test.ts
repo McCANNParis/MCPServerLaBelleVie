@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { CSRF_NAME_SALT, CSRF_VALUE_SALT } from '../../src/lbv/config';
 import { LbvApiError, LbvAuthError, LbvNotAuthenticatedError } from '../../src/lbv/errors';
-import { LbvHttp, parseCsrf, saltCsrf } from '../../src/lbv/http';
+import { LbvHttp, parseCsrf, rateLimitDelayMs, saltCsrf } from '../../src/lbv/http';
 
 /** Minimal login form as rendered on the homepage, exercising both attribute orders. */
 function loginHtml(): string {
@@ -306,6 +306,15 @@ describe('rate limiting (429)', () => {
     const http = new LbvHttp({ fetchImpl: impl, baseUrl: 'https://lbv.test', sleepImpl: async (ms) => void delays.push(ms) });
     await http.getJson('/api/panier');
     expect(delays).toEqual([5000]);
+  });
+
+  it('reads Retry-After as an HTTP-date too', () => {
+    const now = Date.parse('Sat, 05 Dec 2026 10:00:00 GMT');
+    const at = (v: string) => new Response('', { status: 429, headers: { 'retry-after': v } });
+    expect(rateLimitDelayMs(at('Sat, 05 Dec 2026 10:00:03 GMT'), 0, now)).toBe(3000);
+    expect(rateLimitDelayMs(at('Sat, 05 Dec 2026 09:59:00 GMT'), 0, now)).toBe(0);
+    expect(rateLimitDelayMs(at('Sat, 05 Dec 2026 11:00:00 GMT'), 0, now)).toBe(5000);
+    expect(rateLimitDelayMs(at('soon'), 1, now)).toBe(2000);
   });
 
   it('gives up after the retries with a short error that names the page title, not its HTML', async () => {

@@ -36,11 +36,19 @@ export const RATE_LIMIT_RETRIES = 2;
 /** Longest wait honoured from a Retry-After header, so a tool call stays well under its time limit. */
 const MAX_RETRY_DELAY_MS = 5_000;
 
-/** Delay before retry `attempt` (0-based): Retry-After when given (capped), else 1 s, 2 s. */
-export function rateLimitDelayMs(res: Response, attempt: number): number {
-  const header = res.headers.get('retry-after');
-  const seconds = header !== null && /^\d+$/.test(header.trim()) ? Number(header.trim()) : NaN;
-  const ms = Number.isFinite(seconds) ? seconds * 1000 : 1000 * 2 ** attempt;
+/**
+ * Delay before retry `attempt` (0-based): Retry-After when given, as seconds or an
+ * HTTP-date (capped at 5 s), else 1 s, 2 s.
+ */
+export function rateLimitDelayMs(res: Response, attempt: number, now = Date.now()): number {
+  const header = res.headers.get('retry-after')?.trim() ?? '';
+  let ms = 1000 * 2 ** attempt;
+  if (/^\d+$/.test(header)) {
+    ms = Number(header) * 1000;
+  } else if (header) {
+    const at = Date.parse(header);
+    if (Number.isFinite(at)) ms = Math.max(0, at - now);
+  }
   return Math.min(ms, MAX_RETRY_DELAY_MS);
 }
 
