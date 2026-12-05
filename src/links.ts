@@ -35,16 +35,30 @@ function remainingTtlSeconds(record: LinkRecord): number {
   return Math.ceil(LINK_CODE_TTL_SECONDS - (Date.now() - record.createdAt) / 1000);
 }
 
-/** Load a link if it is still redeemable (exists, not expired, attempts not exhausted). */
-export async function getLinkRecord(code: string): Promise<LinkRecord | null> {
+/**
+ * Attempts a link record carries itself. Links minted before the separate
+ * counter existed stored their count here; it still counts against the cap.
+ */
+function legacyAttempts(record: LinkRecord): number {
+  return Math.max(0, Number(record.attempts) || 0);
+}
+
+/** The raw record, if it exists and has not expired. */
+async function loadLiveRecord(code: string): Promise<LinkRecord | null> {
   if (!/^[A-Za-z0-9_-]{20,64}$/.test(code)) return null; // reject junk before hitting the store
-  const store = getSessionStore();
-  const value = await store.load(linkKey(code));
+  const value = await getSessionStore().load(linkKey(code));
   if (!value || typeof value !== 'object') return null;
   const record = value as LinkRecord;
   // The memory and file stores ignore TTLs, so expiry is enforced here too.
-  if (remainingTtlSeconds(record) <= 0) return null;
-  const attempts = Number(await store.load(triesKey(code))) || 0;
+  return remainingTtlSeconds(record) <= 0 ? null : record;
+}
+
+/** Load a link if it is still redeemable (exists, not expired, attempts not exhausted). */
+export async function getLinkRecord(code: string): Promise<LinkRecord | null> {
+  const record = await loadLiveRecord(code);
+  if (!record) return null;
+  const counted = Number(await getSessionStore().load(triesKey(code))) || 0;
+  const attempts = counted + legacyAttempts(record);
   return attempts >= LINK_MAX_ATTEMPTS ? null : { ...record, attempts };
 }
 
@@ -53,15 +67,22 @@ export async function getLinkRecord(code: string): Promise<LinkRecord | null> {
  * atomic, so parallel submissions cannot share a slot: at most
  * LINK_MAX_ATTEMPTS logins are ever tried per link. Returns the attempt
  * number, or null when the cap is reached (the code is then destroyed).
+ *
+ * The counter outlives the link (it expires with the link's own TTL), so a
+ * reservation still in flight when the link is destroyed keeps counting up
+ * instead of starting again at 1; and the link is checked again after the
+ * increment, so a destroyed link never hands out a slot.
  */
 export async function reserveAttempt(code: string): Promise<number | null> {
-  const record = await getLinkRecord(code);
+  const record = await loadLiveRecord(code);
   if (!record) return null;
-  const attempt = await getSessionStore().incr(triesKey(code), Math.max(1, remainingTtlSeconds(record)));
+  const counted = await getSessionStore().incr(triesKey(code), Math.max(1, remainingTtlSeconds(record)));
+  const attempt = counted + legacyAttempts(record);
   if (attempt > LINK_MAX_ATTEMPTS) {
     await consumeLinkCode(code);
     return null;
   }
+  if (!(await loadLiveRecord(code))) return null;
   return attempt;
 }
 
@@ -89,9 +110,11 @@ export async function settleFailedAttempt(code: string, attempt: number): Promis
   return true;
 }
 
-/** Destroy a code (on successful use, or when attempts are exhausted). */
+/**
+ * Destroy a code (on successful use, or when attempts are exhausted). Its
+ * attempt counter is left to expire with the link's TTL, so a late
+ * reservation cannot restart the count.
+ */
 export async function consumeLinkCode(code: string): Promise<void> {
-  const store = getSessionStore();
-  await store.clear(linkKey(code));
-  await store.clear(triesKey(code));
+  await getSessionStore().clear(linkKey(code));
 }

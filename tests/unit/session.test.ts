@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   FileSessionStore,
   SessionStoreConfigError,
@@ -99,9 +99,23 @@ describe('sessionKeyFor', () => {
   });
 });
 
-describe('versioned values and counters (in-memory store)', () => {
-  it('compareAndSet writes only at the expected version, and only if the key exists', async () => {
+/** Strip KV/Upstash credentials for a suite, so it never touches a real Redis. */
+function withoutKv(): void {
+  beforeEach(() => {
+    for (const k of KV_VARS) vi.stubEnv(k, '');
     setSessionStore(null);
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    setSessionStore(null);
+  });
+}
+
+describe('versioned values and counters (in-memory store)', () => {
+  withoutKv();
+
+  it('compareAndSet writes only at the expected version, and only if the key exists', async () => {
     const store = getSessionStore();
     expect(await store.compareAndSet('k', 0, { a: 1 }, 60)).toBe(false); // missing key
     expect(await store.saveVersioned('k', { a: 1 }, 60)).toBe(1);
@@ -109,32 +123,44 @@ describe('versioned values and counters (in-memory store)', () => {
     expect(await store.compareAndSet('k', 1, { a: 3 }, 60)).toBe(true);
     expect(await store.loadVersioned('k')).toEqual({ value: { a: 3 }, version: 2 });
     await store.clear('k');
-    expect(await store.loadVersioned('k')).toEqual({ value: null, version: 0 });
-    setSessionStore(null);
+    expect(await store.loadVersioned('k')).toEqual({ value: null, version: 2 });
+    expect(await store.compareAndSet('k', 2, { a: 4 }, 60)).toBe(false); // deleted
+  });
+
+  it('never reuses a version after a delete, so an old call cannot overwrite a new record', async () => {
+    const store = getSessionStore();
+    await store.saveVersioned('conn', { account: 'A' }, 60);
+    const held = (await store.loadVersioned('conn')).version; // an in-flight call holds v1
+    await store.clear('conn'); // disconnect
+    await store.saveVersioned('conn', { account: 'B' }, 60); // reconnect
+    expect(await store.compareAndSet('conn', held, { account: 'A' }, 60)).toBe(false);
+    expect((await store.loadVersioned('conn')).value).toEqual({ account: 'B' });
   });
 
   it('incr counts atomically across parallel callers', async () => {
-    setSessionStore(null);
     const store = getSessionStore();
     const values = await Promise.all(Array.from({ length: 10 }, () => store.incr('c', 60)));
     expect([...values].sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-    setSessionStore(null);
+  });
+
+  it('incr counters expire after their window, which later increments do not extend', async () => {
+    const store = getSessionStore();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
+    expect(await store.incr('ip', 600)).toBe(1);
+    now.mockReturnValue(1_000_000 + 599_000);
+    expect(await store.incr('ip', 600)).toBe(2);
+    now.mockReturnValue(1_000_000 + 600_000);
+    expect(await store.load('ip')).toBeNull();
+    expect(await store.incr('ip', 600)).toBe(1);
   });
 });
 
 describe('getSessionStore on Vercel without KV', () => {
+  withoutKv();
+
   it('refuses the file store with a clear configuration error', () => {
-    const saved = { VERCEL: process.env.VERCEL, VITEST: process.env.VITEST };
-    process.env.VERCEL = '1';
-    delete process.env.VITEST;
-    setSessionStore(null);
-    try {
-      expect(() => getSessionStore()).toThrow(SessionStoreConfigError);
-    } finally {
-      process.env.VITEST = saved.VITEST;
-      if (saved.VERCEL === undefined) delete process.env.VERCEL;
-      else process.env.VERCEL = saved.VERCEL;
-      setSessionStore(null);
-    }
+    vi.stubEnv('VERCEL', '1');
+    vi.stubEnv('VITEST', '');
+    expect(() => getSessionStore()).toThrow(SessionStoreConfigError);
   });
 });

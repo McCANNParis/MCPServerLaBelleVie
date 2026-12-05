@@ -13,7 +13,11 @@ import { SESSION_TTL_SECONDS } from './lbv/config';
 export interface SessionStore {
   load(key: string): Promise<unknown | null>;
   save(key: string, jar: unknown, ttlSeconds?: number): Promise<void>;
-  /** Delete a key, and its version counter if it has one. */
+  /**
+   * Delete a key. A versioned key's version counter is kept (it expires with
+   * the value's last TTL), so a record deleted and then re-created gets a new
+   * version, and a call still holding the old version cannot overwrite it.
+   */
   clear(key: string): Promise<void>;
   /**
    * Atomically add 1 to a counter and return the new value. The TTL is set
@@ -49,6 +53,16 @@ export class SessionStoreConfigError extends Error {
 /** Gitignored JSON file used when KV is unset and we are not in Vitest. */
 export const DEV_STORE_FILENAME = '.lbv-dev-store.json';
 
+/** Where a map-backed store keeps a counter's expiry time (epoch ms). */
+function expiryKey(key: string): string {
+  return `${key}:exp`;
+}
+
+function counterExpired(map: Map<string, unknown>, key: string): boolean {
+  const expiresAt = map.get(expiryKey(key));
+  return typeof expiresAt === 'number' && Date.now() >= expiresAt;
+}
+
 /**
  * The atomic operations for stores that hold everything in one map, read and
  * written synchronously (no await between the read and the write), so each
@@ -60,6 +74,7 @@ abstract class MapBackedStore implements SessionStore {
 
   async load(key: string): Promise<unknown | null> {
     const map = this.read();
+    if (counterExpired(map, key)) return null;
     return map.has(key) ? map.get(key)! : null;
   }
   async save(key: string, jar: unknown): Promise<void> {
@@ -68,13 +83,20 @@ abstract class MapBackedStore implements SessionStore {
     this.write(map);
   }
   async clear(key: string): Promise<void> {
+    // The version key stays (see SessionStore.clear), so a re-created record
+    // never reuses a version an older call still holds.
     const map = this.read();
     map.delete(key);
-    map.delete(versionKey(key));
     this.write(map);
   }
-  async incr(key: string): Promise<number> {
+  async incr(key: string, ttlSeconds: number): Promise<number> {
     const map = this.read();
+    // Counters expire like Redis keys: the window starts at the first
+    // increment and later increments do not extend it.
+    if (!map.has(key) || counterExpired(map, key)) {
+      map.set(key, 0);
+      map.set(expiryKey(key), Date.now() + ttlSeconds * 1000);
+    }
     const next = (Number(map.get(key)) || 0) + 1;
     map.set(key, next);
     this.write(map);
@@ -140,7 +162,8 @@ class UpstashSessionStore implements SessionStore {
     await this.redis.set(key, jar, { ex: ttlSeconds });
   }
   async clear(key: string): Promise<void> {
-    await this.redis.del(key, versionKey(key));
+    // Only the value: the version key expires on its own (see SessionStore.clear).
+    await this.redis.del(key);
   }
   async incr(key: string, ttlSeconds: number): Promise<number> {
     return Number(await this.redis.eval(INCR_SCRIPT, [key], [String(ttlSeconds)]));
