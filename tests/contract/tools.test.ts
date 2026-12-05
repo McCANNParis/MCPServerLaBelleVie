@@ -161,7 +161,7 @@ const EXPECTED_TOOLS = [
 
 async function connect() {
   const server = new McpServer(
-    { name: 'labellevie-mcp', version: '0.1.0' },
+    { name: 'labellevie-mcp', version: '0.2.0' },
     { capabilities: { tools: {} } },
   );
   registerTools(server);
@@ -207,6 +207,32 @@ describe('MCP tool contract', () => {
   it('documents that prepare_checkout does not pay', () => {
     const checkout = tools.find((t) => t.name === 'prepare_checkout');
     expect(checkout?.description ?? '').toMatch(/does NOT (place or )?pay/i);
+  });
+
+  it('annotates every tool, flagging read-only and destructive ones', () => {
+    for (const t of tools) {
+      expect(t.annotations, t.name).toBeDefined();
+      expect(typeof t.annotations?.readOnlyHint, t.name).toBe('boolean');
+    }
+    const readOnly = tools.filter((t) => t.annotations?.readOnlyHint).map((t) => t.name).sort();
+    expect(readOnly).toEqual(
+      [
+        'browse_categories',
+        'check_postal_coverage',
+        'connection_status',
+        'get_delivery_slots',
+        'get_order_products',
+        'list_favorites',
+        'list_recent_orders',
+        'list_usual_products',
+        'prepare_checkout',
+        'search_products',
+        'verify_promo',
+        'view_cart',
+      ].sort(),
+    );
+    const destructive = tools.filter((t) => t.annotations?.destructiveHint).map((t) => t.name).sort();
+    expect(destructive).toEqual(['disconnect_account', 'empty_cart', 'remove_from_cart', 'remove_from_favorites']);
   });
 
   it('gives every tool a JSON-Schema object input', () => {

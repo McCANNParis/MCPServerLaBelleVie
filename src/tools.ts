@@ -105,6 +105,7 @@ export function registerTools(server: McpServer): void {
     'search_products',
     {
       title: 'Search products',
+      annotations: { readOnlyHint: true, openWorldHint: true },
       description:
         'Search the La Belle Vie catalog by keyword. Returns matching products with id, name, price, unit, stock, sale info and category names. Use the returned product id with add_to_cart. Keyword search can conflate meanings (e.g. "banane" returns fresh bananas AND banana-flavored candy) — pass a categoryId from browse_categories to keep only products in that category (and its subcategories).',
       inputSchema: z.object({
@@ -149,6 +150,7 @@ export function registerTools(server: McpServer): void {
     'browse_categories',
     {
       title: 'Browse categories',
+      annotations: { readOnlyHint: true, openWorldHint: true },
       description:
         "Explore the store's category taxonomy. No arguments → the top-level aisles (Primeur, Fromagerie, Épicerie…); parentId → that category's subcategories; query → find categories by name (accent-insensitive) with breadcrumb paths. Use a returned id as categoryId in search_products to filter results.",
       inputSchema: z.object({
@@ -189,6 +191,7 @@ export function registerTools(server: McpServer): void {
     'view_cart',
     {
       title: 'View cart',
+      annotations: { readOnlyHint: true, openWorldHint: true },
       description: 'Show the current basket: line items, quantities and totals.',
       inputSchema: z.object({}),
     },
@@ -209,6 +212,7 @@ export function registerTools(server: McpServer): void {
     'add_to_cart',
     {
       title: 'Add to cart',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       description: 'Add a product to the basket by product id. Quantity defaults to 1.',
       inputSchema: z.object({
         productId: z.string().describe('Product id from search_products'),
@@ -230,6 +234,7 @@ export function registerTools(server: McpServer): void {
     'remove_from_cart',
     {
       title: 'Remove from cart',
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
       description: 'Remove a product (or reduce its quantity) from the basket by product id.',
       inputSchema: z.object({
         productId: z.string().describe('Product id to remove'),
@@ -249,6 +254,7 @@ export function registerTools(server: McpServer): void {
     'empty_cart',
     {
       title: 'Empty cart',
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
       description: 'Remove all items from the basket.',
       inputSchema: z.object({}),
     },
@@ -265,6 +271,7 @@ export function registerTools(server: McpServer): void {
     'check_postal_coverage',
     {
       title: 'Check delivery coverage',
+      annotations: { readOnlyHint: true, openWorldHint: true },
       description: 'Check whether a French postal code is served, with base shipping fee and free-shipping threshold.',
       inputSchema: z.object({ postalCode: z.string().describe('French postal code, e.g. "75011"') }),
     },
@@ -284,6 +291,7 @@ export function registerTools(server: McpServer): void {
     'get_delivery_slots',
     {
       title: 'Get delivery slots',
+      annotations: { readOnlyHint: true, openWorldHint: true },
       description: 'List available delivery windows for a postal code, with times and fees.',
       inputSchema: z.object({
         postalCode: z.string().describe('French postal code, e.g. "75011"'),
@@ -308,6 +316,7 @@ export function registerTools(server: McpServer): void {
     'verify_promo',
     {
       title: 'Verify promo code',
+      annotations: { readOnlyHint: true, openWorldHint: true },
       description: 'Check whether a promo code is valid for the account (requires a connected account).',
       inputSchema: z.object({ code: z.string().min(1).describe('Promo code to verify') }),
     },
@@ -327,6 +336,7 @@ export function registerTools(server: McpServer): void {
     'list_recent_orders',
     {
       title: 'List recent orders',
+      annotations: { readOnlyHint: true, openWorldHint: true },
       description:
         "List the account's recent orders (id, date, number of products) — the starting point for rebuilding a basket from past purchases (requires a connected account). Pass an id to get_order_products to see what it contained, or to reorder to add all of it to the basket.",
       inputSchema: z.object({}),
@@ -354,6 +364,7 @@ export function registerTools(server: McpServer): void {
     'list_usual_products',
     {
       title: 'List usual products',
+      annotations: { readOnlyHint: true, openWorldHint: true },
       description:
         "List the account's most frequently ordered products with id, price, unit and aisle (requires a connected account). Recurring-purchase shortcut: pick ids from here and pass them to add_to_cart or add_to_favorites.",
       inputSchema: z.object({}),
@@ -378,6 +389,7 @@ export function registerTools(server: McpServer): void {
     'reorder',
     {
       title: 'Reorder a past order',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       description:
         'Add every product from a past order into the current basket (requires a connected account). Use list_recent_orders to find an order id, and get_order_products to preview its items first. Sends one request per product; if the site starts rate-limiting it stops and returns the products not added yet. Does not place or pay for the order.',
       inputSchema: z.object({ orderId: z.string().describe('Order id from list_recent_orders') }),
@@ -407,6 +419,7 @@ export function registerTools(server: McpServer): void {
     'get_order_products',
     {
       title: 'Get the products of a past order',
+      annotations: { readOnlyHint: true, openWorldHint: true },
       description:
         'List every product of one past order with quantity, current price, unit and whether it can still be ordered (requires a connected account). Use list_recent_orders to find the order id, then add_to_cart for the products you want — or reorder to take the whole order.',
       inputSchema: z.object({
@@ -444,6 +457,7 @@ export function registerTools(server: McpServer): void {
     'list_favorites',
     {
       title: 'List favorites lists',
+      annotations: { readOnlyHint: true, openWorldHint: true },
       description:
         "List the account's favorites lists (the site's \"listes favoris\") with their products: id, name, price, unit and availability (requires a connected account). Recurring-purchase shortcut: pass product ids to add_to_cart. Expands at most 5 lists per call (the rest are listed by name; pass listId to expand one), since each list costs a request to a rate-limited site.",
       inputSchema: z.object({
@@ -491,6 +505,7 @@ export function registerTools(server: McpServer): void {
     'add_to_favorites',
     {
       title: 'Add a product to favorites',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
       description:
         "Add a product to one of the account's favorites lists (requires a connected account). With neither listId nor listName the account's only list is used (created as \"Mes favoris\" if there is none); listName finds or creates a list by name. Adding a product that is already on the list is a no-op. Does not touch the basket.",
       inputSchema: z.object({
@@ -530,6 +545,7 @@ export function registerTools(server: McpServer): void {
     'remove_from_favorites',
     {
       title: 'Remove a product from favorites',
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
       description:
         'Remove a product from a favorites list (requires a connected account). Without listId the product is removed from every list it is on. Removing a product that is on no list is a no-op. Does not touch the basket.',
       inputSchema: z.object({
@@ -557,6 +573,7 @@ export function registerTools(server: McpServer): void {
     'prepare_checkout',
     {
       title: 'Prepare checkout (ready-to-pay summary)',
+      annotations: { readOnlyHint: true, openWorldHint: true },
       description:
         'Assemble a ready-to-pay summary for the current basket: totals, delivery coverage, a recommended delivery slot and a stock check, plus the basket URL. IMPORTANT: this does NOT place or pay for the order — the user completes payment themselves on labellevie.com.',
       inputSchema: z.object({
@@ -588,6 +605,7 @@ export function registerTools(server: McpServer): void {
     'connect_account',
     {
       title: 'Connect your La Belle Vie account',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
       description:
         'Get a one-time secure link to a login page where you enter your La Belle Vie email and password yourself — credentials never pass through this chat. The link is short-lived and single-use. Completing it replaces any previously connected account.',
       inputSchema: z.object({}),
@@ -622,6 +640,7 @@ export function registerTools(server: McpServer): void {
     'connection_status',
     {
       title: 'Connection status',
+      annotations: { readOnlyHint: true, openWorldHint: false },
       description: 'Show whether a La Belle Vie account is connected for this caller, and which one.',
       inputSchema: z.object({}),
     },
@@ -650,6 +669,7 @@ export function registerTools(server: McpServer): void {
     'disconnect_account',
     {
       title: 'Disconnect account',
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
       description:
         'Disconnect the La Belle Vie account for this caller and delete its stored (encrypted) credentials and session.',
       inputSchema: z.object({}),
