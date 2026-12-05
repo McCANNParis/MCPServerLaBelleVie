@@ -80,11 +80,22 @@ export const REQUEST_TIMEOUT_MS = 15_000;
  */
 export const CALL_BUDGET_MS = 50_000;
 
-/** Read LBV_CALL_BUDGET_MS (operators/tests), else CALL_BUDGET_MS. */
+/**
+ * The most LBV_CALL_BUDGET_MS may be on Vercel: the route's 60 s cap minus
+ * time to return the error and save the cookie jar.
+ */
+export const MAX_CALL_BUDGET_MS = 55_000;
+
+/**
+ * Read LBV_CALL_BUDGET_MS (operators/tests), else CALL_BUDGET_MS. On Vercel it
+ * is capped at MAX_CALL_BUDGET_MS, so a typo cannot let the platform kill a
+ * call before its reply and jar save.
+ */
 export function callBudgetMs(): number {
   const raw = process.env.LBV_CALL_BUDGET_MS;
   const n = raw === undefined || raw === '' ? NaN : Number(raw);
-  return Number.isFinite(n) && n > 0 ? n : CALL_BUDGET_MS;
+  const budget = Number.isFinite(n) && n > 0 ? n : CALL_BUDGET_MS;
+  return process.env.VERCEL ? Math.min(budget, MAX_CALL_BUDGET_MS) : budget;
 }
 
 /** How long a postal code's coverage info is reused before re-asking the site. */

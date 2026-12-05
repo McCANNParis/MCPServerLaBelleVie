@@ -22,7 +22,9 @@ const TEST_LIST_PREFIX = '__lbv_mcp_test_';
 const PAUSE_MS = 3_000;
 
 describe.skipIf(!LIVE)('live La Belle Vie API (read-only / self-reverting)', () => {
-  const client = new LbvClient({ credentials });
+  // One client serves the whole paced suite, so it gets a suite-long budget
+  // instead of the 50 s a single tool call has.
+  const client = new LbvClient({ credentials, callBudgetMs: 30 * 60_000 });
 
   beforeEach(() => new Promise<void>((resolve) => setTimeout(resolve, PAUSE_MS)));
 
@@ -30,8 +32,10 @@ describe.skipIf(!LIVE)('live La Belle Vie API (read-only / self-reverting)', () 
     // Sweep throwaway lists left behind by a run that died between add and delete.
     if (!credentials) return;
     try {
-      for (const list of await client.listFavoriteLists()) {
-        if (list.name.startsWith(TEST_LIST_PREFIX)) await client.deleteFavoriteList(list.id);
+      // A fresh client, so a spent suite budget can never block cleanup.
+      const sweeper = new LbvClient({ credentials, callBudgetMs: 110_000 });
+      for (const list of await sweeper.listFavoriteLists()) {
+        if (list.name.startsWith(TEST_LIST_PREFIX)) await sweeper.deleteFavoriteList(list.id);
       }
     } catch (err) {
       console.warn('favorites sweep skipped:', err instanceof Error ? err.message : err);

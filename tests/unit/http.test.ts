@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { CSRF_NAME_SALT, CSRF_VALUE_SALT } from '../../src/lbv/config';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { CSRF_NAME_SALT, CSRF_VALUE_SALT, callBudgetMs } from '../../src/lbv/config';
 import {
   LbvApiError,
   LbvAuthError,
@@ -314,7 +314,60 @@ describe('LbvHttp only re-logs-in on a real "logged out" answer', () => {
   });
 });
 
+describe('LbvHttp treats the "please log in" 400 as logged out', () => {
+  it('re-logs-in and retries once when a 400 asks to log in (promo, profile, addresses)', async () => {
+    const calls: RecordedCall[] = [];
+    const http = new LbvHttp({
+      fetchImpl: makeRecordingFetch(calls, (_m, _p, hit) =>
+        hit === 1
+          ? new Response('{"error":"Connectez-vous pour vérifier le code promo"}', { status: 400 })
+          : new Response('{"ok":true}', { status: 200 }),
+      ) as typeof fetch,
+      credentials: CREDS,
+    });
+    expect(await http.getJson('/api/promo/verify')).toEqual({ ok: true });
+    expect(calls.map((c) => `${c.method} ${new URL(c.url).pathname}`)).toEqual([
+      'GET /api/promo/verify',
+      'GET /',
+      'POST /connexion',
+      'GET /api/promo/verify',
+    ]);
+  });
+});
+
 describe('LbvHttp call budget', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('caps LBV_CALL_BUDGET_MS on Vercel, so the platform cannot cut off the reply', () => {
+    vi.stubEnv('LBV_CALL_BUDGET_MS', '120000');
+    expect(callBudgetMs()).toBe(120_000);
+    vi.stubEnv('VERCEL', '1');
+    expect(callBudgetMs()).toBe(55_000);
+  });
+
+  it('ends a response body that stalls past the budget with LbvBudgetError, not a bare abort', async () => {
+    const stalledBody = ((_input: string | URL | Request, init?: RequestInit) => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"lines":['));
+          init?.signal?.addEventListener('abort', () => controller.error(init.signal!.reason));
+        },
+      });
+      return Promise.resolve(new Response(body, { status: 200 }));
+    }) as typeof fetch;
+    const http = new LbvHttp({ fetchImpl: stalledBody, callBudgetMs: 50 });
+    const started = Date.now();
+    await expect(http.getJson('/api/panier')).rejects.toBeInstanceOf(LbvBudgetError);
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it('tells the caller to check the cart before repeating a change', () => {
+    expect(new LbvBudgetError('/api/panier', 50_000, true).message).toMatch(/check the cart \(view_cart\)/);
+    expect(new LbvBudgetError('/api/panier', 50_000, false).message).toMatch(/before repeating/);
+  });
+
   it('fails with LbvBudgetError once the budget is spent, without sending', async () => {
     const calls: RecordedCall[] = [];
     const http = new LbvHttp({

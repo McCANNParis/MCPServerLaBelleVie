@@ -113,6 +113,8 @@ async function pace(
   // dispatch in between and overdue requests are spaced out again.
   let gap = (lastDispatchAt.get(host) ?? 0) + intervalMs - Date.now();
   while (gap > 0) {
+    // Never sleep past the caller's deadline: fail now instead.
+    if (deadlineAt !== null && Date.now() + gap >= deadlineAt) throw onDeadline();
     await sleep(gap);
     gap = (lastDispatchAt.get(host) ?? 0) + intervalMs - Date.now();
   }
@@ -149,6 +151,17 @@ async function isCloudflareBlock(res: Response): Promise<boolean> {
   return /cf-error-details|Attention Required! \| Cloudflare|Just a moment\.\.\.|challenge-platform|cf-browser-verification/i.test(
     text,
   );
+}
+
+/**
+ * A few endpoints (promo verification, profile, addresses) answer a logged-out
+ * request with a 400 whose body asks the user to log in ("Connectez-vous…").
+ * Only that 400 means "logged out"; any other 400 is the request itself.
+ */
+async function isLoggedOut400(res: Response): Promise<boolean> {
+  if (res.status !== 400) return false;
+  const text = await res.clone().text().catch(() => '');
+  return /connectez[- ]vous|non connect|not logged in|login required/i.test(text);
 }
 
 /** A 3xx is how this site answers a logged-out request on most endpoints. */
@@ -306,12 +319,14 @@ export class LbvHttp {
 
     const isAuthEndpoint = path.includes('/connexion');
     // Logged-out JSON and page endpoints redirect to `/` rather than answering
-    // 401, so a redirect counts as "unauthenticated" too. A 400 does not: it
-    // is the site rejecting the request itself (bad id, invalid code), and a
-    // login plus retry would only spend three more paced requests on it.
+    // 401, so a redirect counts as "unauthenticated" too. A plain 400 does
+    // not: it is the site rejecting the request itself (bad id, invalid code),
+    // and a login plus retry would only spend three more paced requests on it.
+    // The exception is the 400 that asks the user to log in (isLoggedOut400).
     // login() issues its own requests with _isRetry, so the handshake can
     // never recurse here.
-    const looksUnauthenticated = isRedirect(res) || res.status === 401 || res.status === 403;
+    const looksUnauthenticated =
+      isRedirect(res) || res.status === 401 || res.status === 403 || (await isLoggedOut400(res));
     if (looksUnauthenticated && !opts._isRetry && !isAuthEndpoint && this.credentials) {
       const relogged = await this.login().then(
         () => true,
@@ -374,7 +389,7 @@ export class LbvHttp {
       await this.storeCookies(url, res);
 
       if (await isCloudflareBlock(res)) throw new LbvBlockedError(res.status, path);
-      if (res.status !== 429) return res;
+      if (res.status !== 429) return this.buffer(res, path, timeoutMs);
 
       const hinted = retryAfterMs(res);
       await res.body?.cancel().catch(() => undefined);
@@ -392,6 +407,25 @@ export class LbvHttp {
         throw new LbvRateLimitError(path, Math.max(1, Math.ceil(base / 1000)));
       }
       await this.sleep(wait);
+    }
+  }
+
+  /**
+   * Read the body while the request's abort signal still guards it, so a body
+   * that stalls past the deadline ends with the same typed error as a stalled
+   * fetch (callers such as reorder rely on LbvTimeoutError), not a bare abort.
+   */
+  private async buffer(res: Response, path: string, timeoutMs: number): Promise<Response> {
+    const init = { status: res.status, statusText: res.statusText, headers: res.headers };
+    if ([101, 204, 205, 304].includes(res.status)) return new Response(null, init);
+    try {
+      return new Response(await res.arrayBuffer(), init);
+    } catch (err) {
+      if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+        if (timeoutMs < this.requestTimeoutMs) throw this.deadlineError(path, timeoutMs, true);
+        throw new LbvTimeoutError(path, timeoutMs);
+      }
+      throw err;
     }
   }
 
