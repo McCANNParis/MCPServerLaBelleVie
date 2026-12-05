@@ -113,8 +113,12 @@ async function pace(
   // dispatch in between and overdue requests are spaced out again.
   let gap = (lastDispatchAt.get(host) ?? 0) + intervalMs - Date.now();
   while (gap > 0) {
-    // Never sleep past the caller's deadline: fail now instead.
-    if (deadlineAt !== null && Date.now() + gap >= deadlineAt) throw onDeadline();
+    // Never sleep past the caller's deadline: fail now instead, and give back
+    // the slot (when no one has queued behind it) so no one waits for it.
+    if (deadlineAt !== null && Date.now() + gap >= deadlineAt) {
+      if (nextSlotAt.get(host) === slot + intervalMs) nextSlotAt.set(host, slot);
+      throw onDeadline();
+    }
     await sleep(gap);
     gap = (lastDispatchAt.get(host) ?? 0) + intervalMs - Date.now();
   }
@@ -315,7 +319,7 @@ export class LbvHttp {
       headers.set('content-type', 'application/json; charset=UTF-8');
     }
 
-    const res = await this.send(method, url, path, headers, body);
+    let res = await this.send(method, url, path, headers, body);
 
     const isAuthEndpoint = path.includes('/connexion');
     // Logged-out JSON and page endpoints redirect to `/` rather than answering
@@ -337,9 +341,11 @@ export class LbvHttp {
         },
       );
       if (relogged) {
+        await res.body?.cancel().catch(() => undefined);
         return this.request(method, path, { ...opts, _isRetry: true });
       }
     }
+    res = await this.settle(res);
     return res;
   }
 
@@ -367,6 +373,9 @@ export class LbvHttp {
       const remaining = this.remainingMs();
       if (remaining <= 0) throw this.deadlineError(path, 0, false);
       const timeoutMs = Math.min(this.requestTimeoutMs, remaining);
+      // Decided before dispatch: when both limits are equal, the deadline wins,
+      // so the caller still gets the "check before repeating" message.
+      const deadlineLimits = remaining <= this.requestTimeoutMs;
       let res: Response;
       try {
         res = await this.fetchImpl(url, {
@@ -380,16 +389,22 @@ export class LbvHttp {
         });
       } catch (err) {
         if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
-          // Cut short by the deadline rather than by the per-request timeout.
-          if (timeoutMs < this.requestTimeoutMs) throw this.deadlineError(path, timeoutMs, true);
-          throw new LbvTimeoutError(path, timeoutMs);
+          throw this.abortError(path, timeoutMs, deadlineLimits);
         }
         throw err;
       }
       await this.storeCookies(url, res);
 
       if (await isCloudflareBlock(res)) throw new LbvBlockedError(res.status, path);
-      if (res.status !== 429) return this.buffer(res, path, timeoutMs);
+      if (res.status !== 429) {
+        // A redirect or 401/403 is judged on its status alone, so request() can
+        // start a re-login without waiting for the body; it settles it later.
+        if (isRedirect(res) || res.status === 401 || res.status === 403) {
+          this.unsettled.set(res, { path, timeoutMs, deadlineLimits });
+          return res;
+        }
+        return this.buffer(res, path, timeoutMs, deadlineLimits);
+      }
 
       const hinted = retryAfterMs(res);
       await res.body?.cancel().catch(() => undefined);
@@ -415,18 +430,42 @@ export class LbvHttp {
    * that stalls past the deadline ends with the same typed error as a stalled
    * fetch (callers such as reorder rely on LbvTimeoutError), not a bare abort.
    */
-  private async buffer(res: Response, path: string, timeoutMs: number): Promise<Response> {
+  private async buffer(
+    res: Response,
+    path: string,
+    timeoutMs: number,
+    deadlineLimits: boolean,
+  ): Promise<Response> {
     const init = { status: res.status, statusText: res.statusText, headers: res.headers };
     if ([101, 204, 205, 304].includes(res.status)) return new Response(null, init);
     try {
       return new Response(await res.arrayBuffer(), init);
     } catch (err) {
       if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
-        if (timeoutMs < this.requestTimeoutMs) throw this.deadlineError(path, timeoutMs, true);
-        throw new LbvTimeoutError(path, timeoutMs);
+        throw this.abortError(path, timeoutMs, deadlineLimits);
       }
       throw err;
     }
+  }
+
+  /** Responses send() returned before reading their body (see send). */
+  private readonly unsettled = new WeakMap<
+    Response,
+    { path: string; timeoutMs: number; deadlineLimits: boolean }
+  >();
+
+  /** Read the body of a response send() left unread, under the same rules as buffer(). */
+  private async settle(res: Response): Promise<Response> {
+    const pending = this.unsettled.get(res);
+    if (!pending) return res;
+    this.unsettled.delete(res);
+    return this.buffer(res, pending.path, pending.timeoutMs, pending.deadlineLimits);
+  }
+
+  /** The typed error for an aborted fetch or body read. */
+  private abortError(path: string, timeoutMs: number, deadlineLimits: boolean): Error {
+    // Cut short by the deadline rather than by the per-request timeout.
+    return deadlineLimits ? this.deadlineError(path, timeoutMs, true) : new LbvTimeoutError(path, timeoutMs);
   }
 
   /** Log in via POST /connexion using the verified CSRF handshake. */

@@ -342,6 +342,7 @@ describe('LbvHttp call budget', () => {
 
   it('caps LBV_CALL_BUDGET_MS on Vercel, so the platform cannot cut off the reply', () => {
     vi.stubEnv('LBV_CALL_BUDGET_MS', '120000');
+    vi.stubEnv('VERCEL', '');
     expect(callBudgetMs()).toBe(120_000);
     vi.stubEnv('VERCEL', '1');
     expect(callBudgetMs()).toBe(55_000);
@@ -361,6 +362,54 @@ describe('LbvHttp call budget', () => {
     const started = Date.now();
     await expect(http.getJson('/api/panier')).rejects.toBeInstanceOf(LbvBudgetError);
     expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it('reports LbvBudgetError when the budget and the request timeout end together', async () => {
+    const stalledBody = ((_input: string | URL | Request, init?: RequestInit) => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          init?.signal?.addEventListener('abort', () => controller.error(init.signal!.reason));
+        },
+      });
+      return Promise.resolve(new Response(body, { status: 200 }));
+    }) as typeof fetch;
+    // remaining (≤ 60 ms) never exceeds the 60 ms request timeout here.
+    const http = new LbvHttp({ fetchImpl: stalledBody, requestTimeoutMs: 60, callBudgetMs: 60 });
+    await expect(http.getJson('/api/panier')).rejects.toBeInstanceOf(LbvBudgetError);
+  });
+
+  it('starts a re-login on a 302 at once, without waiting for its body', async () => {
+    const calls: RecordedCall[] = [];
+    let first = true;
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      calls.push({ method, url, headers: new Headers(init?.headers) });
+      if (url.includes('/api/panier') && first) {
+        first = false;
+        // Headers arrive, the body never does.
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            init?.signal?.addEventListener('abort', () => controller.error(init.signal!.reason));
+          },
+        });
+        return new Response(body, { status: 302, headers: { location: '/' } });
+      }
+      if (method === 'GET' && !url.includes('/api')) {
+        return new Response(loginHtml(), { status: 200, headers: { 'content-type': 'text/html' } });
+      }
+      return new Response('{"ok":true}', { status: 200 });
+    }) as typeof fetch;
+    const http = new LbvHttp({ fetchImpl, credentials: CREDS, requestTimeoutMs: 5_000, callBudgetMs: 10_000 });
+    const started = Date.now();
+    expect(await http.getJson('/api/panier')).toEqual({ ok: true });
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(calls.map((c) => `${c.method} ${new URL(c.url).pathname}`)).toEqual([
+      'GET /api/panier',
+      'GET /',
+      'POST /connexion',
+      'GET /api/panier',
+    ]);
   });
 
   it('tells the caller to check the cart before repeating a change', () => {
