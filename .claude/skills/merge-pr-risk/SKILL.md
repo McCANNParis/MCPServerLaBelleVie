@@ -15,11 +15,18 @@ R=McCANNParis/MCPServerLaBelleVie; N=<pr number>
 gh api repos/$R/pulls/$N --jq '{base: .base.ref, head: .head.ref, author: .user.login, mergeable, mergeable_state, additions, deletions}'
 gh api --paginate "repos/$R/pulls/$N/files?per_page=100" --jq '.[] | "\(.status) \(.filename) +\(.additions) -\(.deletions)"'
 gh api --paginate "repos/$R/commits/$(gh api repos/$R/pulls/$N --jq .head.sha)/check-runs?per_page=100" --jq '.check_runs[] | "\(.name): \(.conclusion // .status)"'
-# Review threads with their resolution state and full first comment:
-gh api graphql -F owner=McCANNParis -F name=MCPServerLaBelleVie -F n=$N -f query='
-  query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n){
-    reviewThreads(first:100){nodes{isResolved path line comments(first:1){nodes{author{login} body}}}}}}}' \
-  --jq '.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved|not) | "\(.path):\(.line) \(.comments.nodes[0].author.login)\n\(.comments.nodes[0].body)\n"'
+# Review threads with their resolution state and full first comment, every page
+# (a PR can have more than 100 threads):
+cursor=null
+while :; do
+  page=$(gh api graphql -F owner=McCANNParis -F name=MCPServerLaBelleVie -F n=$N -F cursor="$cursor" -f query='
+    query($owner:String!,$name:String!,$n:Int!,$cursor:String){repository(owner:$owner,name:$name){pullRequest(number:$n){
+      reviewThreads(first:100, after:$cursor){pageInfo{hasNextPage endCursor}
+        nodes{isResolved path line comments(first:1){nodes{author{login} body}}}}}}}')
+  jq -r '.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved|not) | "\(.path):\(.line) \(.comments.nodes[0].author.login)\n\(.comments.nodes[0].body)\n"' <<<"$page"
+  [ "$(jq -r '.data.repository.pullRequest.reviewThreads.pageInfo.hasNextPage' <<<"$page")" = true ] || break
+  cursor=$(jq -r '.data.repository.pullRequest.reviewThreads.pageInfo.endCursor' <<<"$page")
+done
 ```
 
 Read each unresolved thread in full: severity labels (critical, major, security) can sit anywhere in the body.

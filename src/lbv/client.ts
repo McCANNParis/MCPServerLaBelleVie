@@ -1,5 +1,5 @@
-import { POSTAL_COVERAGE_TTL_SECONDS, REORDER_TIME_BUDGET_MS } from './config';
-import { isUpstreamLimit } from './errors';
+import { POSTAL_COVERAGE_TTL_SECONDS, REORDER_DEADLINE_MS, REORDER_TIME_BUDGET_MS } from './config';
+import { isUpstreamLimit, LbvTimeoutError } from './errors';
 import { LbvHttp, type Credentials, type LbvHttpOptions } from './http';
 import {
   buildSearchUrl,
@@ -412,54 +412,76 @@ export class LbvClient {
   /** Add every product from a past order into the cart. */
   async reorder(
     orderId: string | number,
-    opts: { timeBudgetMs?: number } = {},
+    opts: { timeBudgetMs?: number; deadlineMs?: number } = {},
   ): Promise<ReorderResult> {
     const started = Date.now();
     const budget = opts.timeBudgetMs ?? REORDER_TIME_BUDGET_MS;
-    const requested = await this.getOrderProducts(orderId);
-    const added: ReorderResult['added'] = [];
-    const failed: ReorderResult['failed'] = [];
-    const notAttempted: ReorderResult['notAttempted'] = [];
-    let stoppedReason: string | null = null;
-    for (const item of requested) {
-      const entry = { productId: item.productId, name: item.name, quantity: item.quantity };
-      if (!stoppedReason && Date.now() - started > budget) {
-        stoppedReason = `Stopped after ${Math.round(budget / 1000)} s to stay within the server's time limit (La Belle Vie requests are paced). Add the remaining products with add_to_cart.`;
-      }
-      if (stoppedReason) {
-        notAttempted.push(entry);
-        continue;
-      }
-      try {
-        await this.addToCart(item.productId, item.quantity);
-        added.push(entry);
-      } catch (err) {
-        if (isUpstreamLimit(err)) {
-          // Stop rather than fire every remaining add into a 429.
-          stoppedReason = err.message;
+    // Every request below, including pacing waits, retries and a re-login, must
+    // finish before this deadline, so the report always gets back to the caller.
+    this.http.setDeadline(started + (opts.deadlineMs ?? REORDER_DEADLINE_MS));
+    try {
+      const requested = await this.getOrderProducts(orderId);
+      const added: ReorderResult['added'] = [];
+      const failed: ReorderResult['failed'] = [];
+      const notAttempted: ReorderResult['notAttempted'] = [];
+      let stoppedReason: string | null = null;
+      for (const item of requested) {
+        const entry = { productId: item.productId, name: item.name, quantity: item.quantity };
+        if (!stoppedReason && Date.now() - started > budget) {
+          stoppedReason = `Stopped after ${Math.round(budget / 1000)} s to stay within the server's time limit (La Belle Vie requests are paced). Add the remaining products with add_to_cart.`;
+        }
+        if (stoppedReason) {
           notAttempted.push(entry);
           continue;
         }
-        failed.push({
-          productId: item.productId,
-          name: item.name,
-          reason: err instanceof Error ? err.message : String(err),
-        });
+        try {
+          await this.addToCart(item.productId, item.quantity);
+          added.push(entry);
+        } catch (err) {
+          if (isUpstreamLimit(err)) {
+            // Stop rather than fire every remaining add into a 429.
+            stoppedReason = err.message;
+            notAttempted.push(entry);
+            continue;
+          }
+          if (err instanceof LbvTimeoutError) {
+            stoppedReason = `Stopped to stay within the server's time limit. Check view_cart, then add the remaining products with add_to_cart.`;
+            if (err.dispatched) {
+              // The add was sent but its answer never came: it may have gone through.
+              failed.push({
+                productId: item.productId,
+                name: item.name,
+                reason: 'La Belle Vie did not answer in time; this product may or may not be in the basket (check view_cart).',
+              });
+            } else {
+              notAttempted.push(entry);
+            }
+            continue;
+          }
+          failed.push({
+            productId: item.productId,
+            name: item.name,
+            reason: err instanceof Error ? err.message : String(err),
+          });
+        }
       }
-    }
-    // Never lose the per-item results to a failed final read, and only start
-    // that read while the time budget still leaves room to finish it.
-    let cart: Cart | null = null;
-    let cartNote: string | null = null;
-    if (!stoppedReason && Date.now() - started <= budget) {
-      try {
-        cart = await this.getCart();
-      } catch (err) {
-        // Keep the site's cooldown instruction when it is what stopped the read.
-        if (isUpstreamLimit(err)) cartNote = err.message;
+      // Never lose the per-item results to a failed final read, and only start
+      // that read while the time budget still leaves room to finish it.
+      let cart: Cart | null = null;
+      let cartNote: string | null = null;
+      if (!stoppedReason && Date.now() - started <= budget) {
+        try {
+          cart = await this.getCart();
+        } catch (err) {
+          // Keep the site's cooldown instruction when it is what stopped the read.
+          if (isUpstreamLimit(err)) cartNote = err.message;
+          else if (err instanceof LbvTimeoutError) cartNote = 'Out of time for this call; use view_cart.';
+        }
       }
+      return { orderId: String(orderId), requested, added, failed, notAttempted, stoppedReason, cart, cartNote };
+    } finally {
+      this.http.setDeadline(null);
     }
-    return { orderId: String(orderId), requested, added, failed, notAttempted, stoppedReason, cart, cartNote };
   }
 
   // --- Favorites lists (auth-required) ------------------------------------

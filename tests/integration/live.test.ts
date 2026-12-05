@@ -36,7 +36,7 @@ describe.skipIf(!LIVE)('live La Belle Vie API (read-only / self-reverting)', () 
     } catch (err) {
       console.warn('favorites sweep skipped:', err instanceof Error ? err.message : err);
     }
-  });
+  }, 120_000); // one GET and a DELETE per leftover list, each paced and possibly retried
 
   it('exposes no order-placing / payment method (guardrail)', () => {
     const surface = client as unknown as Record<string, unknown>;
