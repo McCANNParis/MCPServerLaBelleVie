@@ -86,6 +86,14 @@ export function renderLocked(): string {
   );
 }
 
+export function renderIpLimited(): string {
+  return page(
+    'Trop de tentatives',
+    `<h1>Trop de tentatives</h1>
+<p>Trop de connexions ont été tentées depuis votre réseau. Patientez une dizaine de minutes, puis réessayez avec le même lien s'il est encore valide.</p>`,
+  );
+}
+
 export function renderMisconfigured(): string {
   return page(
     'Serveur mal configuré',

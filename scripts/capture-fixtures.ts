@@ -101,7 +101,9 @@ async function main(): Promise<void> {
   }
 
   const dir = mkdtempSync(join(tmpdir(), 'lbv-captures-'));
-  const client = new LbvClient({ credentials: { email, password } });
+  // One client for the whole capture run, so it gets a run-long budget
+  // (the default is sized for a single tool call).
+  const client = new LbvClient({ credentials: { email, password }, callBudgetMs: 30 * 60_000 });
   const http = client.http;
 
   console.log(`→ Logging in as ${maskEmail(email)} …`);

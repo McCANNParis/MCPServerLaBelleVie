@@ -167,7 +167,10 @@ jobs:
           for _ in $(seq 1 60); do
             state=$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}" --jq 'if .merged then "merged" elif .state == "closed" then "closed" else "open" end')
             case "$state" in
-              merged) gh workflow run deps-promote.yml --ref dev && echo "Promotion started."; exit 0 ;;
+              merged)
+                if gh workflow run deps-promote.yml --ref dev; then echo "Promotion started."; exit 0; fi
+                echo "::error::Could not start the promotion workflow."
+                exit 1 ;;
               closed) echo "PR closed without merging."; exit 0 ;;
             esac
             sleep 30

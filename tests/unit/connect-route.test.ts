@@ -203,4 +203,37 @@ describe('/connect/[code] route', () => {
     expect(statuses.slice(0, 10).every((s) => s === 401)).toBe(true);
     expect(statuses[10]).toBe(429);
   });
+
+  it('tells an IP over the limit to wait, not to ask for a new link', async () => {
+    let last: Response | undefined;
+    for (let i = 0; i < 11; i++) {
+      const { code } = await createLinkCode(`sub:${i}`);
+      last = await POST(
+        new Request(`http://localhost/connect/${code}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/x-www-form-urlencoded', 'x-forwarded-for': '203.0.113.8' },
+          body: new URLSearchParams({ email: 'a@b.fr', password: 'wrong' }).toString(),
+        }),
+        ctx(code),
+      );
+    }
+    expect(last?.status).toBe(429);
+    const text = (await last?.text()) ?? '';
+    expect(text).toContain('Patientez');
+    expect(text).not.toContain('nouveau lien');
+  });
+
+  it('does not offer a retry when a network failure used the last attempt', async () => {
+    const { code } = await createLinkCode('sub:a');
+    for (let i = 0; i < 4; i++) {
+      await POST(postReq(code, { email: 'shopper@example.com', password: 'wrong' }), ctx(code));
+    }
+    vi.stubGlobal('fetch', (async () => {
+      throw new TypeError('fetch failed');
+    }) as typeof fetch);
+    const res = await POST(postReq(code, { email: 'shopper@example.com', password: GOOD_PASSWORD }), ctx(code));
+    expect(res.status).toBe(429);
+    expect(await res.text()).not.toContain('Réessayez');
+    expect(await getLinkRecord(code)).toBeNull();
+  });
 });

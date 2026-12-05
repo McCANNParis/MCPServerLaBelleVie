@@ -233,7 +233,8 @@ export class LbvHttp {
     this.retryDelaysMs = opts.retryDelaysMs ?? DEFAULT_RATE_LIMIT_RETRY_DELAYS_MS;
     this.sleep = opts.sleep ?? realSleep;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
-    this.budgetMs = opts.callBudgetMs ?? callBudgetMs();
+    // Whole milliseconds: AbortSignal.timeout refuses a fractional delay.
+    this.budgetMs = Math.floor(opts.callBudgetMs ?? callBudgetMs());
     this.callDeadlineAt = Date.now() + this.budgetMs;
   }
 

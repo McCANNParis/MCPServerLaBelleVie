@@ -348,6 +348,18 @@ describe('LbvHttp call budget', () => {
     expect(callBudgetMs()).toBe(55_000);
   });
 
+  it('uses whole milliseconds for a fractional budget, so the request is not refused with a RangeError', async () => {
+    vi.stubEnv('LBV_CALL_BUDGET_MS', '10000.5');
+    expect(Number.isInteger(callBudgetMs())).toBe(true);
+    const hang = ((_input: string | URL | Request, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+      })) as typeof fetch;
+    const http = new LbvHttp({ fetchImpl: hang, callBudgetMs: 40.5 });
+    const err = await http.getJson('/api/x').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(LbvBudgetError);
+  });
+
   it('ends a response body that stalls past the budget with LbvBudgetError, not a bare abort', async () => {
     const stalledBody = ((_input: string | URL | Request, init?: RequestInit) => {
       const body = new ReadableStream<Uint8Array>({
