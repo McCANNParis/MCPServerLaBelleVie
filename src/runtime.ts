@@ -1,5 +1,5 @@
 import { CookieJar } from 'tough-cookie';
-import { decryptCredentials, getConnection, saveConnection } from './connections';
+import { type ConnectionRecord, decryptCredentials, getConnection, saveConnection } from './connections';
 import { LbvClient } from './lbv/client';
 import { getSessionStore, sessionKeyFor } from './session';
 
@@ -15,11 +15,29 @@ function hydrateJar(serialized: unknown | null): CookieJar {
 }
 
 /**
+ * Whether `current` is still the connection a call started with. A disconnect
+ * deletes it and a reconnect replaces it with a new connectedAt and freshly
+ * encrypted credentials, so either one makes this false.
+ */
+function isSameConnection(started: ConnectionRecord, current: ConnectionRecord | null): current is ConnectionRecord {
+  return (
+    current !== null &&
+    current.connectedAt === started.connectedAt &&
+    current.lbvEmail === started.lbvEmail &&
+    JSON.stringify(current.creds) === JSON.stringify(started.creds)
+  );
+}
+
+/**
  * Run an operation against a session-backed LbvClient acting as `identity`.
  * With a connected account, the client gets the stored authenticated jar plus
  * decrypted credentials for transparent re-login; otherwise an anonymous
  * per-identity jar (guest cart). The jar is saved back after the call, so a
  * login performed on one invocation is reused by the next.
+ *
+ * The connection is re-read before that save: if it was disconnected or
+ * replaced while the call ran, the save is skipped, so a slow call can never
+ * restore deleted credentials or overwrite a newer connection.
  */
 export async function withClient<T>(
   identity: string,
@@ -42,7 +60,10 @@ export async function withClient<T>(
     try {
       const savedJar = client.http.serializeJar();
       if (connection) {
-        await saveConnection(identity, { ...connection, jar: savedJar, lastUsedAt: Date.now() });
+        const current = await getConnection(identity);
+        if (isSameConnection(connection, current)) {
+          await saveConnection(identity, { ...current, jar: savedJar, lastUsedAt: Date.now() });
+        }
       } else {
         await store.save(anonKey, savedJar);
       }
