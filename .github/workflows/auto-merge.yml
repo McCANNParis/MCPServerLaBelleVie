@@ -12,7 +12,7 @@ name: Auto-merge into dev
 
 on:
   pull_request:
-    types: [opened, reopened, ready_for_review, synchronize, labeled, unlabeled]
+    types: [opened, reopened, ready_for_review, synchronize, labeled, unlabeled, edited]
     branches: [dev]
 
 permissions:
@@ -42,24 +42,48 @@ jobs:
       OPTED_OUT: ${{ contains(github.event.pull_request.labels.*.name, 'no-auto-merge') }}
     steps:
       - name: Enable or disable auto-merge
+        id: enable
+        env:
+          CI_CHECK: 'Lint · Typecheck · Test · Build'
         run: |
           set -euo pipefail
+          auto_state() { gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}" --jq 'if .auto_merge == null then "off" else "on" end'; }
           if [ "$OPTED_OUT" = "true" ]; then
-            gh pr merge --disable-auto "$PR_URL" || true
-            echo "::notice::Labelled no-auto-merge; left for a person."
+            for _ in 1 2 3; do
+              [ "$(auto_state)" = "off" ] && break
+              gh pr merge --disable-auto "$PR_URL" || sleep 5
+            done
+            if [ "$(auto_state)" != "off" ]; then
+              echo "::error::Could not turn auto-merge off for this PR; turn it off by hand."; exit 1
+            fi
+            echo "::notice::Labelled no-auto-merge; auto-merge is off and the PR waits for a person."
             exit 0
           fi
+          # Auto-merge only waits for required checks: make sure dev requires CI (fail closed).
+          rules=$(gh api "repos/${GH_REPO}/rules/branches/dev" \
+            --jq '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context]' \
+            2>/dev/null || echo '[]')
+          if ! jq -e --arg c "$CI_CHECK" 'index($c) != null' <<<"$rules" >/dev/null; then
+            echo "::warning::dev does not require '${CI_CHECK}'; auto-merge not enabled."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
           gh pr merge --auto --squash "$PR_URL"
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
           echo "Auto-merge enabled: merges once CI is green and there are no conflicts."
 
       - name: Start the promotion once merged
-        if: env.OPTED_OUT != 'true'
+        if: env.OPTED_OUT != 'true' && steps.enable.outputs.enabled == 'true'
         run: |
           set -uo pipefail
           for _ in $(seq 1 120); do
             state=$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}" --jq 'if .merged then "merged" elif .state == "closed" then "closed" elif .auto_merge == null then "off" else "open" end')
             case "$state" in
-              merged) gh workflow run deps-promote.yml --ref dev && echo "Promotion started."; exit 0 ;;
+              merged)
+                for _ in 1 2 3; do
+                  gh workflow run deps-promote.yml --ref dev && { echo "Promotion started."; exit 0; }
+                  sleep 10
+                done
+                echo "::error::Merged, but could not start Promote dev to main."; exit 1 ;;
               closed) echo "PR closed without merging."; exit 0 ;;
               off) echo "::notice::Auto-merge is off for this PR (CI failed, conflict or disabled)."; exit 0 ;;
             esac

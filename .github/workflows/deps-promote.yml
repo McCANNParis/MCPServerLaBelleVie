@@ -128,6 +128,18 @@ jobs:
             echo "::warning::No completed Socket Security result on ${sha::7}."; return 1
           }
 
+          # held <pr>: true when the PR is labelled no-auto-merge, or its labels can't be read.
+          held() {
+            local labels
+            if ! labels=$(gh api "repos/$R/issues/$1/labels" --jq '.[].name'); then
+              echo "::warning::Could not read the labels of PR #$1; not merging."; return 0
+            fi
+            if grep -qx 'no-auto-merge' <<<"$labels"; then
+              echo "::notice::PR #$1 is labelled no-auto-merge; left for a person."; return 0
+            fi
+            return 1
+          }
+
           open_pr() { # open_pr <head> <base> <title> <body> -> number (reuses an open one)
             local n
             n=$(gh api -X GET "repos/$R/pulls" -f state=open -f head="$OWNER:$1" -f base="$2" --jq '.[0].number // empty')
@@ -166,14 +178,14 @@ jobs:
           ensure_ci "$dev_sha" dev || exit 0
           pr=$(open_pr dev main "Promote dev to main" \
             "Opened by the *Promote dev to main* workflow. It merges this PR by itself once CI and Socket Security are green and there are no conflicts. Label it no-auto-merge to hold it.")
-          if gh api "repos/$R/issues/$pr/labels" --jq '.[].name' | grep -qx 'no-auto-merge'; then
-            echo "::notice::PR #$pr is labelled no-auto-merge; left for a person."; exit 0
-          fi
+          held "$pr" && exit 0
 
           socket_ok "$dev_sha" || exit 0
           if [ "$(wait_mergeable "$pr")" != "true" ]; then
             echo "::warning::PR #$pr is not mergeable; a person needs to look."; exit 0
           fi
 
+          # The label may have been added while this run waited: check it once more.
+          held "$pr" && exit 0
           gh api -X PUT "repos/$R/pulls/$pr/merge" -f merge_method=merge -f sha="$dev_sha" --jq '.message'
           fast_forward_dev "$(sha_of main)" || true
