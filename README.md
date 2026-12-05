@@ -271,8 +271,10 @@ npm run capture-fixtures     # re-capture the orders/favorites responses into a 
   included, is retargeted to `dev` and auto-merged there once CI is green and it has no conflicts
   (`dependabot-auto-merge.yml`; majors stay open). CodeRabbit skips these PRs; Socket Security checks them.
 - **`.github/workflows/deps-promote.yml`** (daily + on demand): opens the `dev` → `main` PR and merges
-  it by itself only when every new commit is from Dependabot, CI and Socket Security are green and there
-  are no conflicts, then fast-forwards `dev` to `main`. Feature work waits for a person.
+  it by itself once CI and Socket Security are green and there are no conflicts, then fast-forwards `dev`
+  to `main`. Label the PR `no-auto-merge` to hold a release.
+- **`.github/workflows/auto-merge.yml`**: every non-draft PR into `dev` from this repository gets GitHub
+  auto-merge (squash) and merges once CI is green with no conflicts; the label `no-auto-merge` opts out.
 - **Agent skills** in `.claude/skills/`: `steward` (PR conventions), `merge-pr-risk` (rate a PR before
   merging) and `live-test-mcp` (run and drive the server as an MCP client).
 

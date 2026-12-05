@@ -1,19 +1,19 @@
-# Promote dev -> main once dependency updates have landed on dev.
+# Promote dev -> main whenever dev has new work that passed CI.
 #
-# Runs daily (Dependabot opens its PRs on Monday morning, Paris time), on
-# demand, and when a person merges a Dependabot PR into dev. Each run:
+# Runs daily, on demand, and when a PR is merged into dev (the auto-merge
+# workflows dispatch it after merges they make, since those start no
+# workflows by themselves). Each run:
 #
 #   1. Keeps dev and main on one history: when main has commits dev lacks,
 #      dev is fast-forwarded to main (or, if both moved, a main -> dev sync PR
 #      is opened and merged when green and conflict-free).
 #   2. Opens (or reuses) the dev -> main PR.
-#   3. Merges it with a merge commit only when ALL of these hold:
-#        - every commit it brings is from Dependabot, apart from this
-#          workflow's own sync merges (feature work on dev, including a
-#          person's merge commit, is never released automatically),
+#   3. Merges it with a merge commit when ALL of these hold:
 #        - the required CI check is green on dev's head,
-#        - every Socket Security check on it concluded "success",
-#        - GitHub reports it mergeable (no conflicts).
+#        - Socket Security's Pull Request Alerts check is present and every
+#          Socket Security check on it concluded "success",
+#        - GitHub reports it mergeable (no conflicts),
+#        - it is not labelled "no-auto-merge".
 #   4. Fast-forwards dev to the new main, so main's "up to date" rule holds
 #      for the next promotion.
 #
@@ -46,7 +46,7 @@ jobs:
     if: >-
       github.repository == 'McCANNParis/MCPServerLaBelleVie' &&
       (github.event_name != 'pull_request' ||
-       (github.event.pull_request.merged && github.event.pull_request.user.login == 'dependabot[bot]'))
+       github.event.pull_request.merged)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -162,27 +162,12 @@ jobs:
           [ "$status" = "ahead" ] || { echo "Nothing to promote."; exit 0; }
 
           dev_sha=$(sha_of dev)
-          # Test dev's head now, even when the PR is left for review below: a sync merge made
-          # with GITHUB_TOKEN starts no CI by itself.
+          # A merge made with GITHUB_TOKEN starts no CI by itself: make sure dev's head is tested.
           ensure_ci "$dev_sha" dev || exit 0
-          pr=$(open_pr dev main "chore(deps): promote dev to main" \
-            "Opened by the *Promote dev to main* workflow. It merges this PR by itself only when every commit is from Dependabot, CI and Socket Security are green and there are no conflicts; otherwise it waits for a person.")
-
-          # Only Dependabot's own commits, plus the merge commits this workflow makes
-          # (github-actions[bot], two parents), may be released without a person.
-          total=$(gh api "repos/$R/compare/main...dev" --jq '.total_commits')
-          if [ "$total" -gt 250 ]; then
-            echo "::notice::dev is $total commits ahead of main (more than one compare page); PR #$pr is left for review."
-            exit 0
-          fi
-          people=$(gh api "repos/$R/compare/main...dev" \
-            --jq '[.commits[] | select(
-                     ((.author.login // "") == "dependabot[bot]" and (.parents | length) == 1)
-                     or ((.author.login // "") == "github-actions[bot]" and (.parents | length) > 1)
-                   | not)] | length')
-          if [ "$people" -gt 0 ]; then
-            echo "::notice::dev carries $people commit(s) from people; PR #$pr is left for review."
-            exit 0
+          pr=$(open_pr dev main "Promote dev to main" \
+            "Opened by the *Promote dev to main* workflow. It merges this PR by itself once CI and Socket Security are green and there are no conflicts. Label it no-auto-merge to hold it.")
+          if gh api "repos/$R/issues/$pr/labels" --jq '.[].name' | grep -qx 'no-auto-merge'; then
+            echo "::notice::PR #$pr is labelled no-auto-merge; left for a person."; exit 0
           fi
 
           socket_ok "$dev_sha" || exit 0

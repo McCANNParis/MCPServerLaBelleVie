@@ -34,8 +34,10 @@ description: Conventions for driving a pull request in this repo to mergeable (b
 
 - Every Dependabot PR is retargeted to `dev` (security updates open against `main` by default) and
   auto-merged there (squash) once CI is green and it has no conflicts. Majors stay open for a person.
-- Promotion to `main` happens automatically only when every commit on `dev` that `main` lacks is from
-  Dependabot. Otherwise the promotion PR waits for a person.
+- PRs from people into `dev` auto-merge too (`auto-merge.yml`) once CI is green with no conflicts, so fix
+  review findings before CI goes green, or label the PR `no-auto-merge` to hold it.
+- Promotion to `main` is automatic: the *Promote dev to main* workflow merges the `dev` → `main` PR once
+  CI and Socket Security are green and it has no conflicts, unless it is labelled `no-auto-merge`.
 
 ## Before merging
 

@@ -1,0 +1,68 @@
+# Auto-merge PRs from people into dev.
+#
+# Every non-draft PR into dev from a branch of this repository gets GitHub
+# auto-merge (squash): it merges by itself once the required CI check is green
+# and it has no conflicts. Add the label "no-auto-merge" to keep a PR open.
+# Dependabot PRs have their own workflow (dependabot-auto-merge.yml), which
+# also keeps majors open.
+#
+# A merge done by auto-merge enabled with GITHUB_TOKEN starts no workflows, so
+# once the PR has merged this job starts "Promote dev to main" itself.
+name: Auto-merge into dev
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review, synchronize, labeled, unlabeled]
+    branches: [dev]
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: auto-merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  auto-merge:
+    name: Auto-merge into dev
+    if: >-
+      github.repository == 'McCANNParis/MCPServerLaBelleVie' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]' &&
+      !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      PR_URL: ${{ github.event.pull_request.html_url }}
+      OPTED_OUT: ${{ contains(github.event.pull_request.labels.*.name, 'no-auto-merge') }}
+    steps:
+      - name: Enable or disable auto-merge
+        run: |
+          set -euo pipefail
+          if [ "$OPTED_OUT" = "true" ]; then
+            gh pr merge --disable-auto "$PR_URL" || true
+            echo "::notice::Labelled no-auto-merge; left for a person."
+            exit 0
+          fi
+          gh pr merge --auto --squash "$PR_URL"
+          echo "Auto-merge enabled: merges once CI is green and there are no conflicts."
+
+      - name: Start the promotion once merged
+        if: env.OPTED_OUT != 'true'
+        run: |
+          set -uo pipefail
+          for _ in $(seq 1 120); do
+            state=$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}" --jq 'if .merged then "merged" elif .state == "closed" then "closed" elif .auto_merge == null then "off" else "open" end')
+            case "$state" in
+              merged) gh workflow run deps-promote.yml --ref dev && echo "Promotion started."; exit 0 ;;
+              closed) echo "PR closed without merging."; exit 0 ;;
+              off) echo "::notice::Auto-merge is off for this PR (CI failed, conflict or disabled)."; exit 0 ;;
+            esac
+            sleep 30
+          done
+          echo "::notice::Not merged within an hour; the scheduled promotion will pick it up."
