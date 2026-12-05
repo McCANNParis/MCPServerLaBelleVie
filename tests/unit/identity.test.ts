@@ -15,6 +15,11 @@ describe('identityFor', () => {
     expect(identityFor(auth({ email: 'Shopper@Example.com' }))).toBe('email:shopper@example.com');
   });
 
+  it('keys a named CLI token by its name', () => {
+    expect(identityFor(auth({ tokenName: 'alice' }))).toBe('token:alice');
+    expect(identityFor(auth({ tokenName: 'bob' }))).not.toBe(identityFor(auth({ tokenName: 'alice' })));
+  });
+
   it('uses the shared static-token identity when there is no extra (static bearer path)', () => {
     expect(identityFor(auth())).toBe(STATIC_TOKEN_IDENTITY);
     expect(identityFor(undefined)).toBe(STATIC_TOKEN_IDENTITY);

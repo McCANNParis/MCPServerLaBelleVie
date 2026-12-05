@@ -2,6 +2,7 @@ import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   descopeIssuerUrl,
   hasOAuthConfig,
+  parseNamedTokens,
   resetDescopeClientForTests,
   verifyToken,
 } from '../../src/auth';
@@ -21,6 +22,7 @@ vi.mock('@descope/node-sdk', () => ({ default: descopeFactory }));
 const STATIC_TOKEN = 'a'.repeat(64);
 const ENV_KEYS = [
   'LBV_API_TOKEN',
+  'LBV_API_TOKENS',
   'DESCOPE_PROJECT_ID',
   'DESCOPE_BASE_URL',
   'LBV_ALLOWED_EMAIL',
@@ -33,6 +35,7 @@ const req = new Request('http://localhost/mcp');
 /** Email-allowlist baseline; individual tests unset or add keys as needed. */
 function configureEnv(): void {
   process.env.LBV_API_TOKEN = STATIC_TOKEN;
+  delete process.env.LBV_API_TOKENS;
   process.env.DESCOPE_PROJECT_ID = 'P2testProjectId';
   process.env.LBV_ALLOWED_EMAIL = 'allowed@example.com';
   delete process.env.LBV_ALLOWED_SUBJECT;
@@ -201,5 +204,38 @@ describe('descopeIssuerUrl', () => {
   it('is undefined without a project id', () => {
     delete process.env.DESCOPE_PROJECT_ID;
     expect(descopeIssuerUrl()).toBeUndefined();
+  });
+});
+
+describe('verifyToken: named tokens (LBV_API_TOKENS)', () => {
+  const ALICE = 'alice-token-0123456789';
+  const BOB = 'bob-token-0123456789ab';
+
+  it('gives each named token its own name, and the shared token none', async () => {
+    process.env.LBV_API_TOKENS = `alice:${ALICE}, bob:${BOB}`;
+    expect((await verifyToken(req, ALICE))?.extra).toEqual({ tokenName: 'alice' });
+    expect((await verifyToken(req, BOB))?.extra).toEqual({ tokenName: 'bob' });
+    expect((await verifyToken(req, BOB))?.scopes).toEqual(['groceries']);
+    expect((await verifyToken(req, STATIC_TOKEN))?.extra).toBeUndefined();
+  });
+
+  it('revokes a token by removing its entry, leaving the others', async () => {
+    process.env.LBV_API_TOKENS = `bob:${BOB}`;
+    expect(await verifyToken(req, ALICE)).toBeUndefined();
+    expect(await verifyToken(req, BOB)).toBeDefined();
+  });
+
+  it.each([
+    ['a duplicate token', `alice:${ALICE},bob:${ALICE}`],
+    ['a duplicate name', `alice:${ALICE},alice:${BOB}`],
+    ['a short token', 'alice:short'],
+    ['a missing name', `:${ALICE}`],
+    ['the shared token reused', `alice:${STATIC_TOKEN}`],
+  ])('rejects the whole list on %s', async (_label, raw) => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    process.env.LBV_API_TOKENS = raw;
+    expect(parseNamedTokens(raw).error).toBeDefined();
+    expect(await verifyToken(req, ALICE)).toBeUndefined();
+    errorSpy.mockRestore();
   });
 });
