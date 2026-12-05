@@ -58,7 +58,12 @@ export async function POST(req: Request, { params }: RouteContext): Promise<Resp
 
   // Verify the credentials against La Belle Vie with a fresh jar; only a
   // successful login is ever persisted.
-  const http = new LbvHttp({ jar: new CookieJar(), credentials: { email, password } });
+  // The route's maxDuration is 30 s, so the login gets a 25 s budget.
+  const http = new LbvHttp({
+    jar: new CookieJar(),
+    credentials: { email, password },
+    callBudgetMs: 25_000,
+  });
   try {
     await http.login();
   } catch (err) {

@@ -72,6 +72,21 @@ export const MAX_RETRY_DELAY_MS = 10_000;
 /** One upstream round trip is aborted after this long, so a hung request cannot outlive the route. */
 export const REQUEST_TIMEOUT_MS = 15_000;
 
+/**
+ * Total time one tool call may spend on La Belle Vie requests (pacing waits,
+ * retries and round trips together). Kept under the route's 60 s maxDuration,
+ * so a slow call ends with a tool error, and its cookie jar is still saved,
+ * instead of being killed by the platform.
+ */
+export const CALL_BUDGET_MS = 50_000;
+
+/** Read LBV_CALL_BUDGET_MS (operators/tests), else CALL_BUDGET_MS. */
+export function callBudgetMs(): number {
+  const raw = process.env.LBV_CALL_BUDGET_MS;
+  const n = raw === undefined || raw === '' ? NaN : Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : CALL_BUDGET_MS;
+}
+
 /** How long a postal code's coverage info is reused before re-asking the site. */
 export const POSTAL_COVERAGE_TTL_SECONDS = 60 * 60; // 1 hour
 

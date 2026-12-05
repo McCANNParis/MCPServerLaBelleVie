@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { CSRF_NAME_SALT, CSRF_VALUE_SALT } from '../../src/lbv/config';
-import { LbvApiError, LbvAuthError, LbvNotAuthenticatedError } from '../../src/lbv/errors';
+import {
+  LbvApiError,
+  LbvAuthError,
+  LbvBudgetError,
+  LbvNotAuthenticatedError,
+  LbvTimeoutError,
+} from '../../src/lbv/errors';
 import { LbvHttp, parseCsrf, saltCsrf } from '../../src/lbv/http';
 
 /** Minimal login form as rendered on the homepage, exercising both attribute orders. */
@@ -272,5 +278,71 @@ describe('ensureLoggedIn', () => {
     });
     await http.ensureLoggedIn();
     expect(calls).toHaveLength(0);
+  });
+});
+
+describe('LbvHttp only re-logs-in on a real "logged out" answer', () => {
+  it('surfaces a 400 at once, without a login or a retry', async () => {
+    const calls: RecordedCall[] = [];
+    const http = new LbvHttp({
+      fetchImpl: makeRecordingFetch(calls, () =>
+        new Response(JSON.stringify({ error: 'Produit inconnu' }), { status: 400 }),
+      ) as typeof fetch,
+      credentials: CREDS,
+    });
+    await expect(http.postJson('/api/panier', { product_id: 'nope', quantity: 1 })).rejects.toBeInstanceOf(
+      LbvApiError,
+    );
+    expect(calls.map((c) => `${c.method} ${new URL(c.url).pathname}`)).toEqual(['POST /api/panier']);
+  });
+
+  it.each([401, 403])('still re-logs-in and retries once on a %i', async (status) => {
+    const calls: RecordedCall[] = [];
+    const http = new LbvHttp({
+      fetchImpl: makeRecordingFetch(calls, (_m, _p, hit) =>
+        hit === 1 ? new Response('{}', { status }) : new Response('{"ok":true}', { status: 200 }),
+      ) as typeof fetch,
+      credentials: CREDS,
+    });
+    expect(await http.getJson('/api/fullprofile')).toEqual({ ok: true });
+    expect(calls.map((c) => `${c.method} ${new URL(c.url).pathname}`)).toEqual([
+      'GET /api/fullprofile',
+      'GET /',
+      'POST /connexion',
+      'GET /api/fullprofile',
+    ]);
+  });
+});
+
+describe('LbvHttp call budget', () => {
+  it('fails with LbvBudgetError once the budget is spent, without sending', async () => {
+    const calls: RecordedCall[] = [];
+    const http = new LbvHttp({
+      fetchImpl: makeRecordingFetch(calls, () => new Response('{}', { status: 200 })) as typeof fetch,
+      callBudgetMs: 1,
+    });
+    await new Promise((r) => setTimeout(r, 5));
+    await expect(http.getJson('/api/panier')).rejects.toBeInstanceOf(LbvBudgetError);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('aborts a hung request when the budget runs out, before the 15 s request timeout', async () => {
+    const hung = ((_input: string | URL | Request, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal!.reason));
+      })) as typeof fetch;
+    const http = new LbvHttp({ fetchImpl: hung, callBudgetMs: 50 });
+    const started = Date.now();
+    await expect(http.getJson('/api/panier')).rejects.toBeInstanceOf(LbvBudgetError);
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it('keeps the per-request timeout error when the budget is not the limit', async () => {
+    const hung = ((_input: string | URL | Request, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal!.reason));
+      })) as typeof fetch;
+    const http = new LbvHttp({ fetchImpl: hung, requestTimeoutMs: 30, callBudgetMs: 10_000 });
+    await expect(http.getJson('/api/panier')).rejects.toBeInstanceOf(LbvTimeoutError);
   });
 });

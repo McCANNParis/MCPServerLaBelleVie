@@ -8,12 +8,14 @@ import {
   MAX_RETRY_DELAY_MS,
   REQUEST_TIMEOUT_MS,
   USER_AGENT,
+  callBudgetMs,
   minRequestIntervalMs,
 } from './config';
 import {
   LbvApiError,
   LbvAuthError,
   LbvBlockedError,
+  LbvBudgetError,
   LbvNotAuthenticatedError,
   LbvRateLimitError,
   LbvTimeoutError,
@@ -52,6 +54,12 @@ export interface LbvHttpOptions {
   sleep?: (ms: number) => Promise<void>;
   /** Abort one round trip after this long (default REQUEST_TIMEOUT_MS). */
   requestTimeoutMs?: number;
+  /**
+   * Total time this client may spend on requests, counted from construction
+   * (default LBV_CALL_BUDGET_MS or 50 s). One client serves one tool call, so
+   * this keeps a whole tool call under the route's time limit.
+   */
+  callBudgetMs?: number;
 }
 
 interface RequestOptions {
@@ -81,6 +89,7 @@ async function pace(
   intervalMs: number,
   sleep: (ms: number) => Promise<void>,
   deadlineAt: number | null = null,
+  onDeadline: () => Error = () => new LbvTimeoutError(new URL(url).pathname, 0, false),
 ): Promise<void> {
   if (intervalMs <= 0) return;
   const host = new URL(url).host;
@@ -88,9 +97,7 @@ async function pace(
   const slot = Math.max(now, nextSlotAt.get(host) ?? 0);
   const wait = slot - now;
   // Don't reserve a slot the caller could not use before its deadline.
-  if (deadlineAt !== null && slot >= deadlineAt) {
-    throw new LbvTimeoutError(new URL(url).pathname, 0, false);
-  }
+  if (deadlineAt !== null && slot >= deadlineAt) throw onDeadline();
   if (wait > MAX_PACING_WAIT_MS) {
     throw new LbvRateLimitError(
       new URL(url).pathname,
@@ -191,6 +198,9 @@ export class LbvHttp {
   private readonly requestTimeoutMs: number;
   /** Absolute time (ms since epoch) after which no request is started or awaited; null = none. */
   private deadlineAt: number | null = null;
+  /** The whole call's budget and when it runs out (ms since epoch). */
+  private readonly budgetMs: number;
+  private readonly callDeadlineAt: number;
 
   constructor(opts: LbvHttpOptions = {}) {
     this.jar = opts.jar ?? new CookieJar();
@@ -202,6 +212,8 @@ export class LbvHttp {
     this.retryDelaysMs = opts.retryDelaysMs ?? DEFAULT_RATE_LIMIT_RETRY_DELAYS_MS;
     this.sleep = opts.sleep ?? realSleep;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
+    this.budgetMs = opts.callBudgetMs ?? callBudgetMs();
+    this.callDeadlineAt = Date.now() + this.budgetMs;
   }
 
   /**
@@ -213,9 +225,22 @@ export class LbvHttp {
     this.deadlineAt = at;
   }
 
-  /** Milliseconds left before the deadline (Infinity when none is set). */
+  /** The earlier of the scoped deadline (setDeadline) and the call budget. */
+  private effectiveDeadline(): number {
+    return this.deadlineAt === null ? this.callDeadlineAt : Math.min(this.deadlineAt, this.callDeadlineAt);
+  }
+
+  /** Milliseconds left before the effective deadline. */
   private remainingMs(): number {
-    return this.deadlineAt === null ? Infinity : this.deadlineAt - Date.now();
+    return this.effectiveDeadline() - Date.now();
+  }
+
+  /** The timeout error for hitting the effective deadline: the budget's own when it is the limit. */
+  private deadlineError(path: string, timeoutMs: number, dispatched: boolean): LbvTimeoutError {
+    const budgetIsLimit = this.deadlineAt === null || this.callDeadlineAt <= this.deadlineAt;
+    return budgetIsLimit
+      ? new LbvBudgetError(path, this.budgetMs, dispatched)
+      : new LbvTimeoutError(path, timeoutMs, dispatched);
   }
 
   hasCredentials(): boolean {
@@ -281,10 +306,12 @@ export class LbvHttp {
 
     const isAuthEndpoint = path.includes('/connexion');
     // Logged-out JSON and page endpoints redirect to `/` rather than answering
-    // 401, so a redirect counts as "unauthenticated" too. login() issues its
-    // own requests with _isRetry, so the handshake can never recurse here.
-    const looksUnauthenticated =
-      isRedirect(res) || res.status === 400 || res.status === 401 || res.status === 403;
+    // 401, so a redirect counts as "unauthenticated" too. A 400 does not: it
+    // is the site rejecting the request itself (bad id, invalid code), and a
+    // login plus retry would only spend three more paced requests on it.
+    // login() issues its own requests with _isRetry, so the handshake can
+    // never recurse here.
+    const looksUnauthenticated = isRedirect(res) || res.status === 401 || res.status === 403;
     if (looksUnauthenticated && !opts._isRetry && !isAuthEndpoint && this.credentials) {
       const relogged = await this.login().then(
         () => true,
@@ -319,9 +346,11 @@ export class LbvHttp {
       await this.applyCookies(url, headers);
       // Nothing may be awaited between pacing and the fetch, or the recorded
       // dispatch time drifts from the real one.
-      await pace(url, this.minIntervalMs, this.sleep, this.deadlineAt);
+      await pace(url, this.minIntervalMs, this.sleep, this.effectiveDeadline(), () =>
+        this.deadlineError(path, 0, false),
+      );
       const remaining = this.remainingMs();
-      if (remaining <= 0) throw new LbvTimeoutError(path, 0, false);
+      if (remaining <= 0) throw this.deadlineError(path, 0, false);
       const timeoutMs = Math.min(this.requestTimeoutMs, remaining);
       let res: Response;
       try {
@@ -336,6 +365,8 @@ export class LbvHttp {
         });
       } catch (err) {
         if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+          // Cut short by the deadline rather than by the per-request timeout.
+          if (timeoutMs < this.requestTimeoutMs) throw this.deadlineError(path, timeoutMs, true);
           throw new LbvTimeoutError(path, timeoutMs);
         }
         throw err;
