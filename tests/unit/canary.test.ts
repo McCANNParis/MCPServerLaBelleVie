@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { GET } from '../../app/api/canary/route';
 import { runCanary } from '../../src/canary';
 import { LbvClient } from '../../src/lbv/client';
+import { resetCategoryTreeCache } from '../../src/lbv/categories';
 import { resetCsrfSaltsForTests } from '../../src/lbv/csrf';
 
 const fixture = (name: string) => readFileSync(new URL(`../fixtures/${name}`, import.meta.url), 'utf8');
@@ -17,6 +18,7 @@ function fakeSite(overrides: Record<string, () => Response> = {}): typeof fetch 
     if (key === 'search') return new Response(fixture('search.json'));
     if (key === '/api/categories') return new Response(fixture('categories.json'));
     if (key === '/api/panier/slots') return new Response(fixture('slots.json'));
+    if (key === '/api/postal-code/75011/infos') return new Response(fixture('postal.json'));
     if (key === '/') return new Response(PAGE);
     return new Response('{}');
   }) as typeof fetch;
@@ -24,6 +26,7 @@ function fakeSite(overrides: Record<string, () => Response> = {}): typeof fetch 
 
 afterEach(() => {
   resetCsrfSaltsForTests();
+  resetCategoryTreeCache();
   delete process.env.CANARY_SECRET;
 });
 
@@ -36,6 +39,7 @@ describe('runCanary', () => {
       ['search "lait"', true],
       ['category tree', true],
       ['delivery slots for 75011', true],
+      ['postal coverage for 75011', true],
     ]);
     expect(report.ok).toBe(true);
   });
@@ -53,6 +57,42 @@ describe('runCanary', () => {
       new LbvClient({ fetchImpl: fakeSite({ search: () => new Response('{"found":0,"hits":[]}') }) }),
     );
     expect(report.steps.find((s) => s.step === 'search "lait"')?.ok).toBe(false);
+  });
+});
+
+describe('runCanary review fixes', () => {
+  const stepOk = async (fetchImpl: typeof fetch, step: string) =>
+    (await runCanary(new LbvClient({ fetchImpl }))).steps.find((s) => s.step === step);
+
+  it('fails the category step on a 503 even when a healthy tree is cached', async () => {
+    expect((await stepOk(fakeSite(), 'category tree'))?.ok).toBe(true);
+    const down = fakeSite({ '/api/categories': () => new Response('down', { status: 503 }) });
+    expect((await stepOk(down, 'category tree'))?.ok).toBe(false);
+  });
+
+  it('fails the slots step when the response loses its slots field, but accepts empty lists', async () => {
+    const renamed = fakeSite({ '/api/panier/slots': () => new Response('{"renamed_slots":[]}') });
+    expect((await stepOk(renamed, 'delivery slots for 75011'))?.ok).toBe(false);
+    const empty = fakeSite({ '/api/panier/slots': () => new Response('{"slots":[]}') });
+    expect((await stepOk(empty, 'delivery slots for 75011'))?.ok).toBe(true);
+    const bare = fakeSite({ '/api/panier/slots': () => new Response('[]') });
+    expect((await stepOk(bare, 'delivery slots for 75011'))?.ok).toBe(true);
+  });
+
+  it('checks postal coverage and fails when 75011 is not covered', async () => {
+    const uncovered = fakeSite({ '/api/postal-code/75011/infos': () => new Response('{}') });
+    expect((await stepOk(uncovered, 'postal coverage for 75011'))?.ok).toBe(false);
+  });
+
+  it('measures a step after it finishes', async () => {
+    const slow = fakeSite({
+      search: () => new Response(fixture('search.json')),
+    });
+    const delayed = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).includes('search.')) await new Promise((r) => setTimeout(r, 40));
+      return slow(input, init);
+    }) as typeof fetch;
+    expect((await stepOk(delayed, 'search "lait"'))?.ms).toBeGreaterThanOrEqual(30);
   });
 });
 

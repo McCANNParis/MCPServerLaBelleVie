@@ -1,13 +1,15 @@
 import { timingSafeEqual } from 'node:crypto';
 import { currentSalts, discoverSalts } from './lbv/csrf';
+import { CATEGORIES_PATH, parseCategoryTree } from './lbv/categories';
 import { LbvClient } from './lbv/client';
 import { BASE_URL } from './lbv/config';
 import { parseCsrf } from './lbv/http';
+import { buildPostalInfoPath, buildSlotsPath, parsePostalCoverage, parseSlots } from './lbv/slots';
 
 /**
  * A daily, guest-only check that the parts of labellevie.com this server
  * depends on still look the way the code expects. No account, no writes:
- * five paced reads. Each step reports ok, how long it took and a detail.
+ * six paced reads. Each check reads the site directly, never a cache. Each step reports ok, how long it took and a detail.
  */
 export interface CanaryStep {
   step: string;
@@ -25,7 +27,8 @@ export interface CanaryReport {
 async function run(step: string, fn: () => Promise<string>): Promise<CanaryStep> {
   const started = Date.now();
   try {
-    return { step, ok: true, ms: Date.now() - started, detail: await fn() };
+    const detail = await fn();
+    return { step, ok: true, ms: Date.now() - started, detail };
   } catch (err) {
     const detail = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
     return { step, ok: false, ms: Date.now() - started, detail: detail.slice(0, 300) };
@@ -64,15 +67,31 @@ export async function runCanary(client = new LbvClient()): Promise<CanaryReport>
   );
   steps.push(
     await run('category tree', async () => {
-      const tree = await client.getCategoryTree(true);
+      // Direct read: the client's tree falls back to a cached copy when a refresh fails.
+      const raw = await client.http.getJson<unknown>(CATEGORIES_PATH, { xhr: false, accept: 'application/json' });
+      const tree = parseCategoryTree(raw);
       if (tree.roots.length < 3) throw new Error(`only ${tree.roots.length} root categories`);
       return `${tree.roots.length} root categories, ${tree.byId.size} in all`;
     }),
   );
   steps.push(
     await run('delivery slots for 75011', async () => {
-      const r = await client.getSlots('75011');
-      return `${r.slots.length} slots`;
+      const raw = await client.http.getJson<unknown>(buildSlotsPath({ postalCode: '75011' }));
+      // parseSlots turns an unknown shape into "no slots"; check the shape first.
+      const container = raw as { slots?: unknown } | null;
+      if (!Array.isArray(raw) && !Array.isArray(container?.slots)) {
+        throw new Error('the slots response has no slots list: the format changed');
+      }
+      return `${parseSlots(raw).slots.length} slots`;
+    }),
+  );
+  steps.push(
+    await run('postal coverage for 75011', async () => {
+      // Direct read: the client caches coverage answers.
+      const raw = await client.http.getJson<Record<string, unknown>>(buildPostalInfoPath('75011'), { xhr: false });
+      const coverage = parsePostalCoverage(raw);
+      if (!coverage.covered) throw new Error('75011 is reported as not covered: the format changed or delivery stopped');
+      return `covered (${coverage.cityName ?? 'unknown city'})`;
     }),
   );
   return { ok: steps.every((s) => s.ok), checkedAt: new Date().toISOString(), steps };

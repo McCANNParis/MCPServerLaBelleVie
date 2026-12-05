@@ -492,9 +492,12 @@ export class LbvHttp {
       if (!(err instanceof LbvAuthError)) throw err;
       // The salts may have changed with a site redeploy: look for them in the
       // site's JS (at most once a day per process) and retry only if they differ.
-      const found = await discoverSalts(html, this.baseUrl + '/', (url) => this.getText(url));
-      if (!found || (found.name === salts.name && found.value === salts.value)) throw err;
-      await this.postLogin(c, saltCsrf(tokens, found));
+      // Bundle reads never start a login of their own (_isRetry).
+      const found = await discoverSalts(html, this.baseUrl + '/', (url) => this.getText(url, { _isRetry: true }));
+      // Another login in this process may have cached newer salts meanwhile.
+      const fresh = found ?? currentSalts(html);
+      if (fresh.name === salts.name && fresh.value === salts.value) throw err;
+      await this.postLogin(c, saltCsrf(tokens, fresh));
     }
   }
 

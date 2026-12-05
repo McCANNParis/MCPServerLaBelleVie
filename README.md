@@ -276,9 +276,9 @@ npm run capture-fixtures     # re-capture the orders/favorites responses into a 
   favorites); without them, only the guest cases. Kept off the PR path so a flaky external API never
   blocks a merge.
 - **`.github/workflows/canary.yml`** (daily, and via *Run workflow*): calls `/api/canary` on the production
-  deployment, which runs five paced, guest-only reads of labellevie.com from Vercel's own IPs (login form CSRF
-  inputs, CSRF salts, search, category tree, delivery slots). A failure opens one issue labelled `canary`, or
-  comments on the open one. Needs repo secrets `CANARY_URL` (the deployment's base URL) and `CANARY_SECRET`
+  deployment, which runs six paced, guest-only reads of labellevie.com from Vercel's own IPs (login form CSRF
+  inputs, CSRF salts, search, category tree, delivery slots, postal coverage), never from a cache. A failure opens one issue labelled `canary`, or
+  comments on the open one. Needs repo secrets `CANARY_URL` (the deployment's base URL, which must start with `https://`) and `CANARY_SECRET`
   (16+ characters, also set on Vercel); without them it warns and passes.
 - **Dependabot** (`.github/dependabot.yml`, Mondays 06:00 Paris): every update PR, security ones
   included, is retargeted to `dev` and auto-merged there once CI is green and it has no conflicts

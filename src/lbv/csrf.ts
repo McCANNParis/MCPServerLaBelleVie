@@ -1,4 +1,5 @@
 import { CSRF_NAME_SALT, CSRF_VALUE_SALT } from './config';
+import { isUpstreamLimit, LbvTimeoutError } from './errors';
 
 /**
  * The two salts La Belle Vie's front end appends to the login form's CSRF
@@ -17,6 +18,8 @@ export const BUILT_IN_SALTS: CsrfSalts = { name: CSRF_NAME_SALT, value: CSRF_VAL
 
 /** How long salts found in a bundle are trusted, and how often bundles may be re-read. */
 export const SALT_CACHE_MS = 24 * 60 * 60 * 1000;
+/** After a discovery that could not read the bundles, how long before another may try. */
+export const FAILED_DISCOVERY_RETRY_MS = 10 * 60 * 1000;
 /** Most scripts fetched per discovery: each one is a paced request to the site. */
 export const MAX_BUNDLES_FETCHED = 3;
 
@@ -34,7 +37,7 @@ export function findSalts(text: string): { name: string; value: string } | null 
 export function scriptUrls(html: string, baseUrl: string): string[] {
   const origin = new URL(baseUrl).origin;
   const urls: string[] = [];
-  for (const m of html.matchAll(/<script\b[^>]*\bsrc=["']([^"']+)["']/gi)) {
+  for (const m of html.matchAll(/<script\b[^>]*?\ssrc\s*=\s*["']([^"']+)["']/gi)) {
     try {
       const url = new URL(m[1], baseUrl);
       if (url.origin === origin && !urls.includes(url.href)) urls.push(url.href);
@@ -48,7 +51,9 @@ export function scriptUrls(html: string, baseUrl: string): string[] {
 
 // Process-wide cache: one discovery serves every client in this process.
 let discovered: { salts: CsrfSalts; at: number } | null = null;
-let lastDiscoveryAt = 0;
+// When the next discovery may run: a day after one that read the bundles,
+// FAILED_DISCOVERY_RETRY_MS after one that could not.
+let nextDiscoveryAt = 0;
 
 /** Salts for a login on this page: inline in the page, else recently discovered, else built-in. */
 export function currentSalts(pageHtml: string, now = Date.now()): CsrfSalts {
@@ -60,8 +65,10 @@ export function currentSalts(pageHtml: string, now = Date.now()): CsrfSalts {
 
 /**
  * Look for the salts in the page's JS bundles. At most once per SALT_CACHE_MS
- * per process, so a wrong password never turns into repeated bundle fetches.
- * Returns null when it already ran recently or found nothing.
+ * per process, so a wrong password never turns into repeated bundle fetches;
+ * after a discovery whose bundle reads failed, again after FAILED_DISCOVERY_RETRY_MS.
+ * Returns null when it already ran recently or found nothing. A rate limit or
+ * a timeout is thrown, not skipped, so the caller keeps the cooldown advice.
  */
 export async function discoverSalts(
   pageHtml: string,
@@ -69,26 +76,32 @@ export async function discoverSalts(
   fetchText: (url: string) => Promise<string>,
   now = Date.now(),
 ): Promise<CsrfSalts | null> {
-  if (now - lastDiscoveryAt < SALT_CACHE_MS) return null;
-  lastDiscoveryAt = now;
+  if (now < nextDiscoveryAt) return null;
+  // Claim the slot first so concurrent logins do not fetch the bundles too.
+  nextDiscoveryAt = now + FAILED_DISCOVERY_RETRY_MS;
+  let failed = false;
   for (const url of scriptUrls(pageHtml, baseUrl)) {
     let text: string;
     try {
       text = await fetchText(url);
-    } catch {
+    } catch (err) {
+      if (isUpstreamLimit(err) || err instanceof LbvTimeoutError) throw err;
+      failed = true;
       continue;
     }
     const found = findSalts(text);
     if (found) {
       discovered = { salts: { ...found, source: 'bundle' }, at: now };
+      nextDiscoveryAt = now + SALT_CACHE_MS;
       return discovered.salts;
     }
   }
+  if (!failed) nextDiscoveryAt = now + SALT_CACHE_MS;
   return null;
 }
 
 /** Test seam: forget discovered salts and allow a new discovery. */
 export function resetCsrfSaltsForTests(): void {
   discovered = null;
-  lastDiscoveryAt = 0;
+  nextDiscoveryAt = 0;
 }

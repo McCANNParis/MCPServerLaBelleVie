@@ -38,6 +38,11 @@ jobs:
             echo "skipped=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # The bearer secret goes out with the first request: refuse anything but https.
+          case "$CANARY_URL" in
+            https://*) ;;
+            *) echo "::error::CANARY_URL must start with https:// (the secret is sent with the request)."; exit 1 ;;
+          esac
           code=$(curl -sS -o report.json -w '%{http_code}' --max-time 90 \
             -H "Authorization: Bearer $CANARY_SECRET" "${CANARY_URL%/}/api/canary") || code=000
           echo "HTTP $code"
