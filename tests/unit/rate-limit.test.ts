@@ -239,6 +239,33 @@ describe('pacing', () => {
     await expect(http.getJson('/slow')).rejects.toBeInstanceOf(LbvTimeoutError);
   });
 
+  it('does not reserve a pacing slot past the deadline', async () => {
+    const http = new LbvHttp({ minIntervalMs: 15_000, retryDelaysMs: [], fetchImpl: queuedFetch([], [() => json({})]) });
+    await http.getJson('/a');
+    http.setDeadline(Date.now() + 1_000);
+    const err = await http.getJson('/b').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(LbvTimeoutError);
+    expect((err as LbvTimeoutError).dispatched).toBe(false);
+  });
+
+  it('surfaces a timeout during automatic re-login instead of "not connected"', async () => {
+    let n = 0;
+    const fetchImpl = (async (_: unknown, init?: RequestInit) => {
+      n += 1;
+      if (n === 1) return new Response(null, { status: 302, headers: { location: '/' } });
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal!.reason));
+      });
+    }) as unknown as typeof fetch;
+    const http = new LbvHttp({
+      retryDelaysMs: [],
+      requestTimeoutMs: 30,
+      fetchImpl,
+      credentials: { email: 'a@example.com', password: 'x' },
+    });
+    await expect(http.getJson('/api/fullprofile')).rejects.toBeInstanceOf(LbvTimeoutError);
+  });
+
   it('fails fast instead of queuing far into the future', async () => {
     // A sleep that never ends keeps /b parked on its reserved slot.
     const opts = { minIntervalMs: 15_000, sleep: () => new Promise<void>(() => {}), retryDelaysMs: [] };
@@ -309,6 +336,47 @@ describe('LbvClient under rate limiting', () => {
     expect(result.added.map((a) => a.productId)).toEqual(['1']);
     expect(result.cart).toBeNull();
     expect(result.stoppedReason).toBeNull();
+  });
+
+  it('reorder answers before its deadline when the final cart read hangs', async () => {
+    const order = { id: 1, products: [{ product_id: 1, quantity: 1, product: { id: 1, name: 'P1' } }] };
+    let n = 0;
+    const fetchImpl = (async (_: unknown, init?: RequestInit) => {
+      n += 1;
+      if (n <= 2) return json(n === 1 ? order : cartJson);
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal!.reason));
+      });
+    }) as unknown as typeof fetch;
+    const client = new LbvClient({ fetchImpl, assumeLoggedIn: true, credentials: { email: 'a@example.com', password: 'x' } });
+    const t0 = Date.now();
+    const result = await client.reorder('1', { deadlineMs: 80 });
+    expect(Date.now() - t0).toBeLessThan(1000);
+    expect(result.added.map((a) => a.productId)).toEqual(['1']);
+    expect(result.cart).toBeNull();
+    expect(result.cartNote).toContain('view_cart');
+  });
+
+  it('reorder reports an add that timed out as uncertain, not as not attempted', async () => {
+    const order = {
+      id: 1,
+      products: [1, 2].map((n) => ({ product_id: n, quantity: 1, product: { id: n, name: `P${n}` } })),
+    };
+    let n = 0;
+    const fetchImpl = (async (_: unknown, init?: RequestInit) => {
+      n += 1;
+      if (n === 1) return json(order);
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal!.reason));
+      });
+    }) as unknown as typeof fetch;
+    const client = new LbvClient({ fetchImpl, assumeLoggedIn: true, credentials: { email: 'a@example.com', password: 'x' } });
+    const result = await client.reorder('1', { deadlineMs: 80 });
+    expect(result.added).toEqual([]);
+    expect(result.failed.map((f) => f.productId)).toEqual(['1']);
+    expect(result.failed[0].reason).toContain('may or may not');
+    expect(result.notAttempted.map((a) => a.productId)).toEqual(['2']);
+    expect(result.stoppedReason).toContain('time limit');
   });
 
   it('caches postal coverage across clients', async () => {

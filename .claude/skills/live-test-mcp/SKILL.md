@@ -10,15 +10,25 @@ description: Build, start and live-test this MCP server end to end as a real MCP
 ```bash
 node -v                      # needs 24+; on cloud sandboxes: export PATH=/opt/node24/bin:$PATH
 npm ci && npm run build
+rm -f .lbv-dev-store.json                      # start from an empty local store
 export LBV_API_TOKEN=$(openssl rand -hex 32)   # throwaway token for this run only
-LBV_CRED_KEY=$(openssl rand -hex 32) npx next start -H 127.0.0.1 -p 3000 &
-curl -s localhost:3000/api/health      # apiToken/credKey true; sessionStore "memory" without KV
+# Empty KV variables keep the server off any shared store, even if .env.local sets them
+# (Next.js never overrides a variable already in the environment).
+KV_REST_API_URL= KV_REST_API_TOKEN= UPSTASH_REDIS_REST_URL= UPSTASH_REDIS_REST_TOKEN= \
+  LBV_CRED_KEY=$(openssl rand -hex 32) npx next start -H 127.0.0.1 -p 3000 &
+curl -s localhost:3000/api/health      # must say sessionStore "memory" (meaning: not KV); stop if it says "kv"
 ```
 
 Bind to `127.0.0.1` so nothing else on the network can reach the server with that token.
-`next start` without KV uses an in-memory store (fine for one process, gone when it stops). `npm run dev`
-uses `.lbv-dev-store.json` instead: connections stored there are encrypted with `LBV_CRED_KEY`, so keep
-the same key across restarts if you want a connected account to survive.
+
+Never live-test against a shared KV store: every static-token caller shares one identity, so a
+`connect_account` here would replace the connection other deployments use.
+
+Without KV, both `next start` and `next dev` keep connections in `.lbv-dev-store.json` in the working
+directory. It is a file, not memory: it survives restarts and holds the encrypted credentials and the cookie
+jar. They are encrypted with `LBV_CRED_KEY`, which the server does not generate; a later run with another key
+still reports the account as connected but cannot decrypt it, so account tools ask to reconnect. Delete the
+file when you are done (`rm -f .lbv-dev-store.json`).
 
 ## 2. Drive it with the SDK client
 

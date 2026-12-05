@@ -80,12 +80,17 @@ async function pace(
   url: string,
   intervalMs: number,
   sleep: (ms: number) => Promise<void>,
+  deadlineAt: number | null = null,
 ): Promise<void> {
   if (intervalMs <= 0) return;
   const host = new URL(url).host;
   const now = Date.now();
   const slot = Math.max(now, nextSlotAt.get(host) ?? 0);
   const wait = slot - now;
+  // Don't reserve a slot the caller could not use before its deadline.
+  if (deadlineAt !== null && slot >= deadlineAt) {
+    throw new LbvTimeoutError(new URL(url).pathname, 0, false);
+  }
   if (wait > MAX_PACING_WAIT_MS) {
     throw new LbvRateLimitError(
       new URL(url).pathname,
@@ -184,6 +189,8 @@ export class LbvHttp {
   private readonly retryDelaysMs: number[];
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly requestTimeoutMs: number;
+  /** Absolute time (ms since epoch) after which no request is started or awaited; null = none. */
+  private deadlineAt: number | null = null;
 
   constructor(opts: LbvHttpOptions = {}) {
     this.jar = opts.jar ?? new CookieJar();
@@ -195,6 +202,20 @@ export class LbvHttp {
     this.retryDelaysMs = opts.retryDelaysMs ?? DEFAULT_RATE_LIMIT_RETRY_DELAYS_MS;
     this.sleep = opts.sleep ?? realSleep;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
+  }
+
+  /**
+   * Bound every request (pacing, retries, fetches, automatic login) by an
+   * absolute deadline, so a long tool call can return its partial results
+   * before the route's time limit. Pass null to clear it.
+   */
+  setDeadline(at: number | null): void {
+    this.deadlineAt = at;
+  }
+
+  /** Milliseconds left before the deadline (Infinity when none is set). */
+  private remainingMs(): number {
+    return this.deadlineAt === null ? Infinity : this.deadlineAt - Date.now();
   }
 
   hasCredentials(): boolean {
@@ -268,8 +289,8 @@ export class LbvHttp {
       const relogged = await this.login().then(
         () => true,
         (err: unknown) => {
-          // Being rate-limited mid-login is not "bad credentials": surface it.
-          if (isUpstreamLimit(err)) throw err;
+          // Being rate-limited or timed out mid-login is not "bad credentials": surface it.
+          if (isUpstreamLimit(err) || err instanceof LbvTimeoutError) throw err;
           return false;
         },
       );
@@ -298,7 +319,10 @@ export class LbvHttp {
       await this.applyCookies(url, headers);
       // Nothing may be awaited between pacing and the fetch, or the recorded
       // dispatch time drifts from the real one.
-      await pace(url, this.minIntervalMs, this.sleep);
+      await pace(url, this.minIntervalMs, this.sleep, this.deadlineAt);
+      const remaining = this.remainingMs();
+      if (remaining <= 0) throw new LbvTimeoutError(path, 0, false);
+      const timeoutMs = Math.min(this.requestTimeoutMs, remaining);
       let res: Response;
       try {
         res = await this.fetchImpl(url, {
@@ -308,11 +332,11 @@ export class LbvHttp {
           redirect: 'manual',
           // Bound every round trip, so a hung upstream cannot run a tool call
           // past the route's time limit.
-          signal: AbortSignal.timeout(this.requestTimeoutMs),
+          signal: AbortSignal.timeout(timeoutMs),
         });
       } catch (err) {
         if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
-          throw new LbvTimeoutError(path, this.requestTimeoutMs);
+          throw new LbvTimeoutError(path, timeoutMs);
         }
         throw err;
       }
@@ -331,7 +355,12 @@ export class LbvHttp {
         );
       }
       // Jitter so parallel callers don't retry in lockstep.
-      await this.sleep(base + Math.floor(Math.random() * 500));
+      const wait = base + Math.floor(Math.random() * 500);
+      // No retry that could not finish before the deadline: report the 429 now.
+      if (wait >= this.remainingMs()) {
+        throw new LbvRateLimitError(path, Math.max(1, Math.ceil(base / 1000)));
+      }
+      await this.sleep(wait);
     }
   }
 

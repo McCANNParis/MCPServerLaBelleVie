@@ -84,9 +84,11 @@ jobs:
           gh api -X PATCH "repos/${GH_REPO}/pulls/${PR_NUMBER}" -f base=dev --jq '.base.ref'
           echo "::notice::Retargeted from '${BASE}' to 'dev': dependency updates go through dev first."
           # The base change is made with GITHUB_TOKEN, so it starts no CI. Dispatch CI on the
-          # PR's merge ref (the head merged into dev); its result lands on the head commit and,
-          # being the newest run of the required check, is the one auto-merge waits for.
-          before=$(gh api -X GET "repos/${GH_REPO}/commits/${HEAD_SHA}/check-runs" -f check_name="$CI_CHECK" --jq '.total_count')
+          # PR's merge ref (the head merged into dev). Its result lands on the head commit, where
+          # the earlier run against the old base can still satisfy the required check, so wait
+          # for the dispatched run itself to succeed before enabling auto-merge.
+          last_id=$(gh api -X GET "repos/${GH_REPO}/commits/${HEAD_SHA}/check-runs" -f check_name="$CI_CHECK" \
+            --jq '[.check_runs[].id] | max // 0')
           for _ in $(seq 1 10); do
             m=$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}" --jq '.mergeable')
             [ "$m" != "null" ] && break; sleep 6
@@ -96,28 +98,46 @@ jobs:
             echo "RETEST_FAILED=1" >> "$GITHUB_ENV"; exit 0
           fi
           gh workflow run ci.yml --ref "$HEAD_REF" -f checkout_ref="refs/pull/${PR_NUMBER}/merge"
+          run_id=""
           for _ in $(seq 1 30); do
-            now=$(gh api -X GET "repos/${GH_REPO}/commits/${HEAD_SHA}/check-runs" -f check_name="$CI_CHECK" --jq '.total_count')
-            [ "$now" -gt "$before" ] && { echo "Re-test against dev started."; exit 0; }
+            run_id=$(gh api -X GET "repos/${GH_REPO}/commits/${HEAD_SHA}/check-runs" -f check_name="$CI_CHECK" \
+              --jq "[.check_runs[] | select(.id > ${last_id}) | .id] | max // empty")
+            [ -n "$run_id" ] && break
             sleep 10
           done
-          echo "::warning::The re-test against dev did not start; auto-merge not enabled."
-          echo "RETEST_FAILED=1" >> "$GITHUB_ENV"
+          if [ -z "$run_id" ]; then
+            echo "::warning::The re-test against dev did not start; auto-merge not enabled."
+            echo "RETEST_FAILED=1" >> "$GITHUB_ENV"; exit 0
+          fi
+          conclusion=""
+          for _ in $(seq 1 90); do
+            conclusion=$(gh api "repos/${GH_REPO}/check-runs/${run_id}" --jq 'if .status == "completed" then .conclusion else "" end')
+            [ -n "$conclusion" ] && break
+            sleep 10
+          done
+          if [ "$conclusion" != "success" ]; then
+            echo "::warning::The re-test against dev ended '${conclusion:-unfinished}'; auto-merge not enabled."
+            echo "RETEST_FAILED=1" >> "$GITHUB_ENV"; exit 0
+          fi
+          echo "Re-test against dev passed."
 
       - name: Check dev requires the CI check
         id: protection
         run: |
           set -uo pipefail
+          # Fail closed: an API error counts as "not required".
           rules=$(gh api "repos/${GH_REPO}/rules/branches/dev" \
-            --jq '[.[] | select(.type == "required_status_checks")] | length' 2>/dev/null || echo 0)
+            --jq '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context]' \
+            2>/dev/null || echo '[]')
           classic=$(gh api "repos/${GH_REPO}/branches/dev" \
-            --jq '.protection.required_status_checks.contexts // [] | length' 2>/dev/null || echo 0)
-          echo "dev: ruleset status-check rules=${rules}, classic required contexts=${classic}"
-          if [ "${rules}" -ge 1 ] || [ "${classic}" -ge 1 ]; then
+            --jq '.protection.required_status_checks.contexts // []' 2>/dev/null || echo '[]')
+          echo "dev required checks: rulesets=${rules} classic=${classic}"
+          if jq -e --arg c "$CI_CHECK" 'index($c) != null' <<<"$rules" >/dev/null 2>&1 \
+            || jq -e --arg c "$CI_CHECK" 'index($c) != null' <<<"$classic" >/dev/null 2>&1; then
             echo "protected=true" >> "$GITHUB_OUTPUT"
           else
             echo "protected=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::dev has no required status check. Auto-merge skipped."
+            echo "::warning::dev does not require '${CI_CHECK}'. Auto-merge skipped."
           fi
 
       - name: Enable auto-merge

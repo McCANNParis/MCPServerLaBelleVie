@@ -108,13 +108,14 @@ jobs:
             echo "null"
           }
 
-          # Socket Security reviews dependency changes on PRs. All of its checks must pass.
+          # Socket Security reviews dependency changes on PRs. Its Pull Request Alerts check
+          # must be present, and every Socket Security check must pass.
           socket_ok() {
             local sha=$1 out
             for _ in $(seq 1 30); do
               out=$(gh api -X GET "repos/$R/commits/$sha/check-runs" -f per_page=100 \
                 --jq '[.check_runs[] | select(.name | startswith("Socket Security"))] |
-                      if length == 0 then "none"
+                      if any(.name == "Socket Security: Pull Request Alerts") | not then "none"
                       elif any(.status != "completed") then "pending"
                       elif all(.conclusion == "success") then "success"
                       else "failure" end')
@@ -148,17 +149,22 @@ jobs:
           if [ "$status" = "diverged" ]; then
             n=$(open_pr main dev "chore: sync main into dev" \
               "main has commits that dev lacks. Merging them keeps one history, so the dev → main promotion can stay up to date with main.")
-            ensure_ci "$(sha_of main)" main || exit 0
+            main_sha=$(sha_of main)
+            ensure_ci "$main_sha" main || exit 0
             if [ "$(wait_mergeable "$n")" != "true" ]; then
               echo "::warning::Sync PR #$n has conflicts; a person needs to resolve them."; exit 0
             fi
-            gh api -X PUT "repos/$R/pulls/$n/merge" -f merge_method=merge --jq '.message'
+            # Pinned: if main moved after CI, GitHub refuses (409) and the next run retries.
+            gh api -X PUT "repos/$R/pulls/$n/merge" -f merge_method=merge -f sha="$main_sha" --jq '.message' || exit 0
             status=$(compare)
           fi
 
           [ "$status" = "ahead" ] || { echo "Nothing to promote."; exit 0; }
 
           dev_sha=$(sha_of dev)
+          # Test dev's head now, even when the PR is left for review below: a sync merge made
+          # with GITHUB_TOKEN starts no CI by itself.
+          ensure_ci "$dev_sha" dev || exit 0
           pr=$(open_pr dev main "chore(deps): promote dev to main" \
             "Opened by the *Promote dev to main* workflow. It merges this PR by itself only when every commit is from Dependabot, CI and Socket Security are green and there are no conflicts; otherwise it waits for a person.")
 
@@ -179,7 +185,6 @@ jobs:
             exit 0
           fi
 
-          ensure_ci "$dev_sha" dev || exit 0
           socket_ok "$dev_sha" || exit 0
           if [ "$(wait_mergeable "$pr")" != "true" ]; then
             echo "::warning::PR #$pr is not mergeable; a person needs to look."; exit 0

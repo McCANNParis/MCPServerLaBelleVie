@@ -87,3 +87,10 @@ export function minRequestIntervalMs(): number {
  * the route's maxDuration (60 s) with what was added and what remains.
  */
 export const REORDER_TIME_BUDGET_MS = 40_000;
+
+/**
+ * Hard deadline for a whole reorder, applied to every upstream request it
+ * makes (pacing, retries, fetches, login), leaving room under maxDuration to
+ * return the report.
+ */
+export const REORDER_DEADLINE_MS = 52_000;

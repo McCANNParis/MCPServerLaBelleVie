@@ -69,8 +69,14 @@ export class LbvTimeoutError extends Error {
   constructor(
     readonly path: string,
     readonly timeoutMs: number,
+    /** False when the request was never sent (no time left); true when it was sent and cut off. */
+    readonly dispatched = true,
   ) {
-    super(`La Belle Vie did not answer ${path} within ${Math.round(timeoutMs / 1000)} s. Try again in a moment.`);
+    super(
+      dispatched
+        ? `La Belle Vie did not answer ${path} within ${Math.round(timeoutMs / 1000)} s. Try again in a moment.`
+        : `Not enough time was left in this call to send ${path} to La Belle Vie. Try again in a moment.`,
+    );
     this.name = 'LbvTimeoutError';
   }
 }
