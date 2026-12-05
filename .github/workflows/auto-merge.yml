@@ -62,6 +62,10 @@ jobs:
             echo "::notice::Labelled no-auto-merge; auto-merge is off and the PR waits for a person."
             exit 0
           fi
+          # Already merged (an earlier run's request won the race): let the next step start the promotion.
+          if [ "$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}" --jq '.merged')" = "true" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
           # Auto-merge only waits for required checks: make sure dev requires CI (fail closed).
           rules=$(gh api "repos/${GH_REPO}/rules/branches/dev" \
             --jq '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context]' \
@@ -69,6 +73,9 @@ jobs:
           if ! jq -e --arg c "$CI_CHECK" 'index($c) != null' <<<"$rules" >/dev/null; then
             # Also cancel a request an earlier run made, so nothing merges without a watcher.
             turn_off
+            if [ "$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}" --jq '.merged')" = "true" ]; then
+              echo "enabled=true" >> "$GITHUB_OUTPUT"; exit 0
+            fi
             echo "::warning::Could not confirm dev requires '${CI_CHECK}'; auto-merge is off."
             echo "enabled=false" >> "$GITHUB_OUTPUT"; exit 0
           fi
