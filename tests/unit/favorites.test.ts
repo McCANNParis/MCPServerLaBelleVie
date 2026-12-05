@@ -159,3 +159,20 @@ describe('LbvClient.removeFromFavorites out of time part-way', () => {
     expect((err as Error).message).toContain('"Apéro" (id 2) may or may not have gone through');
   });
 });
+
+describe('LbvClient.removeFromFavorites before sending', () => {
+  it('says the next list was not attempted when the deadline came before sending', async () => {
+    const client = new LbvClient();
+    vi.spyOn(client, 'listFavoriteLists').mockResolvedValue([
+      { id: '1', name: 'Courses', type: 'default', order: 0, productIds: ['9'] },
+      { id: '2', name: 'Apéro', type: 'default', order: 1, productIds: ['9'] },
+    ]);
+    const http = (client as unknown as { http: { sendJson: (...a: unknown[]) => Promise<unknown> } }).http;
+    vi.spyOn(http, 'sendJson')
+      .mockResolvedValueOnce({})
+      .mockRejectedValueOnce(new LbvBudgetError('/api/favorites/2/products/9', 50_000, false));
+    const err = await client.removeFromFavorites('9').catch((e: unknown) => e);
+    expect((err as Error).message).toContain('Already removed from: "Courses" (id 1)');
+    expect((err as Error).message).toContain('"Apéro" (id 2) was not attempted');
+  });
+});

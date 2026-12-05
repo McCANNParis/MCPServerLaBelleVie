@@ -459,6 +459,12 @@ export class LbvHttp {
     const pending = this.unsettled.get(res);
     if (!pending) return res;
     this.unsettled.delete(res);
+    if (isRedirect(res)) {
+      // A redirect that survived recovery means "logged out", whatever its
+      // body says: drop the body so callers classify it from the status alone.
+      await res.body?.cancel().catch(() => undefined);
+      return new Response(null, { status: res.status, statusText: res.statusText, headers: res.headers });
+    }
     return this.buffer(res, pending.path, pending.timeoutMs, pending.deadlineLimits);
   }
 

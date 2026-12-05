@@ -412,6 +412,21 @@ describe('LbvHttp call budget', () => {
     ]);
   });
 
+  it('reports a redirect that survives re-login as logged out, even if its body stalls', async () => {
+    const stalledRedirect = ((_input: string | URL | Request, init?: RequestInit) => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          init?.signal?.addEventListener('abort', () => controller.error(init.signal!.reason));
+        },
+      });
+      return Promise.resolve(new Response(body, { status: 302, headers: { location: '/' } }));
+    }) as typeof fetch;
+    const http = new LbvHttp({ fetchImpl: stalledRedirect, requestTimeoutMs: 5_000, callBudgetMs: 10_000 });
+    const started = Date.now();
+    await expect(http.getJson('/api/panier')).rejects.toBeInstanceOf(LbvNotAuthenticatedError);
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
   it('tells the caller to check the cart before repeating a change', () => {
     expect(new LbvBudgetError('/api/panier', 50_000, true).message).toMatch(/check the cart \(view_cart\)/);
     expect(new LbvBudgetError('/api/panier', 50_000, false).message).toMatch(/before repeating/);
