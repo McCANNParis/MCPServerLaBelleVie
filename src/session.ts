@@ -241,7 +241,7 @@ export class FileSessionStore extends MapBackedStore {
 let cached: SessionStore | null = null;
 
 /** Read Upstash/Vercel-KV REST credentials from the environment, if present. */
-function readRedisEnv(): { url: string; token: string } | null {
+export function readRedisEnv(): { url: string; token: string } | null {
   const url = process.env.KV_REST_API_URL ?? process.env.UPSTASH_REDIS_REST_URL;
   const token = process.env.KV_REST_API_TOKEN ?? process.env.UPSTASH_REDIS_REST_TOKEN;
   if (url && token) return { url, token };

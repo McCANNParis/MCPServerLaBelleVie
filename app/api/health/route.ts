@@ -1,5 +1,6 @@
 import { hasOAuthConfig, namedTokenStatus, verifyToken } from '../../../src/auth';
 import { hasCredKey } from '../../../src/crypto';
+import { readRedisEnv } from '../../../src/session';
 
 export const dynamic = 'force-dynamic';
 
@@ -20,8 +21,9 @@ export async function GET(req: Request): Promise<Response> {
   const authorized = bearer ? Boolean(await verifyToken(req, bearer)) : false;
   if (!authorized) return json({ status: 'ok', service: 'labellevie-mcp' });
 
-  const sessionStore =
-    process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL ? 'kv' : 'memory';
+  // Same test the store itself applies (URL and token), so a half-configured
+  // KV never reads as ready.
+  const sessionStore = readRedisEnv() ? 'kv' : 'memory';
   const credKey = hasCredKey();
   const body = {
     status: 'ok',
