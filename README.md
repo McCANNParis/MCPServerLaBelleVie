@@ -200,7 +200,8 @@ account-connect flow will work). It never returns secrets.
 ## Environment variables
 
 Server variables go in the **Vercel project**; `LBV_EMAIL`/`LBV_PASSWORD` live only in your local
-`.env.local` (gitignored) for `verify-auth` / integration tests:
+`.env.local` (gitignored) for `verify-auth` / `capture-fixtures`. The integration tests read only the shell
+environment, so export them first (`set -a; . ./.env.local; set +a`):
 
 | Variable | Purpose |
 |---|---|
@@ -261,9 +262,18 @@ npm run capture-fixtures     # re-capture the orders/favorites responses into a 
   `main`.
 - **`.github/workflows/ci.yml`** (push/PR to `dev` & `main`): install → lint → typecheck → test →
   build, on **Node 24**. Fully mocked, no secrets — this is the merge gate.
-- **`.github/workflows/integration.yml`** (manual, via *Run workflow*): runs the live tests with the
-  repo secrets `LBV_EMAIL` / `LBV_PASSWORD`, also on Node 24. Kept off the PR path so a flaky
-  external API never blocks a merge. Community clones only need this if they add their own secrets.
+- **`.github/workflows/integration.yml`** (manual, via *Run workflow*): runs the live tests on Node 24.
+  With the repo secrets `LBV_EMAIL` / `LBV_PASSWORD` it also runs the account cases (login, orders,
+  favorites); without them, only the guest cases. Kept off the PR path so a flaky external API never
+  blocks a merge.
+- **Dependabot** (`.github/dependabot.yml`, Mondays 06:00 Paris): every update PR, security ones
+  included, is retargeted to `dev` and auto-merged there once CI is green and it has no conflicts
+  (`dependabot-auto-merge.yml`; majors stay open). CodeRabbit skips these PRs; Socket Security checks them.
+- **`.github/workflows/deps-promote.yml`** (daily + on demand): opens the `dev` → `main` PR and merges
+  it by itself only when every new commit is from Dependabot, CI and Socket Security are green and there
+  are no conflicts, then fast-forwards `dev` to `main`. Feature work waits for a person.
+- **Agent skills** in `.claude/skills/`: `steward` (PR conventions), `merge-pr-risk` (rate a PR before
+  merging) and `live-test-mcp` (run and drive the server as an MCP client).
 
 Lineage: [HISTORY.md](./HISTORY.md). Frozen snapshot: `git checkout freeze-2026-08-11`.
 

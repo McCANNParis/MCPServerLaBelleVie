@@ -46,3 +46,44 @@ export const LINK_MAX_ATTEMPTS = 5;
 
 /** How long the in-memory category tree is trusted before re-fetching. */
 export const CATEGORY_TREE_TTL_SECONDS = 60 * 60 * 8; // 8 hours
+
+/**
+ * Rate limiting. La Belle Vie's origin (nginx behind Cloudflare) answers 429
+ * after about two quick requests and sends no Retry-After header; probes in
+ * Dec 2026 showed roughly one request every 5–6 s as sustainable per client
+ * IP. The client therefore paces itself and retries a 429 only briefly.
+ */
+
+/** Minimum spacing between two requests to the same host from this process. */
+export const DEFAULT_MIN_REQUEST_INTERVAL_MS = 1500;
+
+/**
+ * A call that would have to queue longer than this for its pacing slot fails
+ * fast with a rate-limit error instead of hanging the MCP request.
+ */
+export const MAX_PACING_WAIT_MS = 20_000;
+
+/** Waits before each retry of a GET answered 429 (one entry per retry). */
+export const DEFAULT_RATE_LIMIT_RETRY_DELAYS_MS = [3000, 6000];
+
+/** Never wait longer than this for one retry, even if Retry-After asks for more. */
+export const MAX_RETRY_DELAY_MS = 10_000;
+
+/** One upstream round trip is aborted after this long, so a hung request cannot outlive the route. */
+export const REQUEST_TIMEOUT_MS = 15_000;
+
+/** How long a postal code's coverage info is reused before re-asking the site. */
+export const POSTAL_COVERAGE_TTL_SECONDS = 60 * 60; // 1 hour
+
+/** Read LBV_MIN_REQUEST_INTERVAL_MS (operators/tests), else the default. */
+export function minRequestIntervalMs(): number {
+  const raw = process.env.LBV_MIN_REQUEST_INTERVAL_MS;
+  const n = raw === undefined || raw === '' ? NaN : Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : DEFAULT_MIN_REQUEST_INTERVAL_MS;
+}
+
+/**
+ * reorder stops sending products after this long, so it always answers within
+ * the route's maxDuration (60 s) with what was added and what remains.
+ */
+export const REORDER_TIME_BUDGET_MS = 40_000;

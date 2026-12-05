@@ -117,17 +117,17 @@ describe('list name matching', () => {
 describe('LbvClient.listFavorites', () => {
   const list = (n: number) => ({ id: String(n), name: `L${n}`, type: 'default', order: n, productIds: [String(n)] });
 
-  it('expands the first 10 lists and returns the rest by id, without fetching their products', async () => {
+  it('expands the first 5 lists and returns the rest by id, without fetching their products', async () => {
     const client = new LbvClient();
-    vi.spyOn(client, 'listFavoriteLists').mockResolvedValue(Array.from({ length: 12 }, (_, i) => list(i + 1)));
+    vi.spyOn(client, 'listFavoriteLists').mockResolvedValue(Array.from({ length: 7 }, (_, i) => list(i + 1)));
     const fetchProducts = vi.spyOn(client, 'getFavoriteListProducts').mockResolvedValue([]);
 
     const result = await client.listFavorites();
 
-    expect(result.lists.map((l) => l.id)).toEqual(['1', '2', '3', '4', '5', '6', '7', '8', '9', '10']);
+    expect(result.lists.map((l) => l.id)).toEqual(['1', '2', '3', '4', '5']);
     expect(result.truncated).toBe(true);
-    expect(result.unexpanded.map((l) => l.id)).toEqual(['11', '12']);
-    expect(fetchProducts).toHaveBeenCalledTimes(10);
+    expect(result.unexpanded.map((l) => l.id)).toEqual(['6', '7']);
+    expect(fetchProducts).toHaveBeenCalledTimes(5);
   });
 
   it('reports nothing unexpanded at or under the cap', async () => {

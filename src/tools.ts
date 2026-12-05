@@ -5,7 +5,13 @@ import { deleteConnection, getConnection, hasConnection } from './connections';
 import { hasCredKey } from './crypto';
 import { identityFor } from './identity';
 import { LINK_CODE_TTL_SECONDS } from './lbv/config';
-import { LbvApiError, LbvAuthError, LbvNotAuthenticatedError } from './lbv/errors';
+import {
+  LbvApiError,
+  LbvAuthError,
+  LbvBlockedError,
+  LbvNotAuthenticatedError,
+  LbvRateLimitError,
+} from './lbv/errors';
 import { createLinkCode } from './links';
 import { withClient } from './runtime';
 import { getSessionStore, sessionKeyFor } from './session';
@@ -28,6 +34,8 @@ async function runTool(
     return await body();
   } catch (err) {
     if (err instanceof LbvNotAuthenticatedError) return notConnected();
+    // Already worded for the model (wait, don't loop); no status prefix needed.
+    if (err instanceof LbvRateLimitError || err instanceof LbvBlockedError) return fail(err.message);
     if (err instanceof LbvAuthError) return fail(`Login failed: ${err.message}`);
     if (err instanceof LbvApiError) return fail(`La Belle Vie API error (${err.status}): ${err.message}`);
     return fail(err instanceof Error ? err.message : String(err));
@@ -93,8 +101,9 @@ Accounts. Catalog, basket, coverage, slot and checkout tools work without an acc
 Limits:
   - search_products is paginated (perPage 1-100, default 25). The text lists at most 25 products; structuredContent carries the whole page. categoryId filtering runs after the store paginates, so a filtered page can be empty while a later page matches.
   - browse_categories returns at most 80 categories, or 40 name matches.
-  - list_favorites expands at most 10 lists; the others are listed by id and name only, and passing one as listId expands it.
+  - list_favorites expands at most 5 lists; the others are listed by id and name only, and passing one as listId expands it.
   - empty_cart clears the whole basket and cannot be undone.
+  - labellevie.com rate-limits requests. Prefer one targeted call over several, call tools one at a time rather than in parallel, and reuse results you already have. When a tool reports rate limiting, wait the time it gives before the next call and do not retry in a loop.
   - Each request is cut off after 60 seconds.
 
 It cannot: place or pay for an order, book a delivery slot, change the delivery address, create a La Belle Vie account, or modify past orders.`;
@@ -410,7 +419,7 @@ export function registerTools(server: McpServer): void {
     {
       title: 'Reorder a past order',
       description:
-        'Add every product from a past order into the current basket, at the quantities ordered then, on top of what is already there (requires a connected account). Returns the products requested, added and failed (with the reason), and the updated cart. Use list_recent_orders to find an order id, and get_order_products to preview its items first. Does not place or pay for the order.',
+        'Add every product from a past order into the current basket, at the quantities ordered then, on top of what is already there (requires a connected account). Returns the products requested, added and failed (with the reason), and the updated cart. Sends one request per product; if the site starts rate-limiting it stops and returns the products not added yet. Use list_recent_orders to find an order id, and get_order_products to preview its items first. Does not place or pay for the order.',
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       inputSchema: z.object({ orderId: z.string().describe('Order id exactly as returned by list_recent_orders') }),
     },
@@ -421,7 +430,15 @@ export function registerTools(server: McpServer): void {
         const text =
           `Reordered order ${orderId}: added ${result.added.length}/${result.requested.length} product(s)` +
           (result.failed.length ? `, ${result.failed.length} failed` : '') +
-          `. Cart subtotal ${euro(result.cart.subtotal)}.`;
+          (result.cart
+            ? `. Cart subtotal ${euro(result.cart.subtotal)}.`
+            : result.cartNote
+              ? `. Cart not re-read: ${result.cartNote}`
+              : '. (Cart not re-read; use view_cart.)') +
+          (result.stoppedReason
+            ? `\nStopped early, ${result.notAttempted.length} product(s) not added yet: ${result.stoppedReason}` +
+              `\nNot added: ${result.notAttempted.map((p) => `${p.name ?? p.productId} (id ${p.productId}, qty ${p.quantity})`).join('; ')}`
+            : '');
         return ok(text, { ...result });
       });
     },
@@ -470,7 +487,7 @@ export function registerTools(server: McpServer): void {
     {
       title: 'List favorites lists',
       description:
-        "List the account's favorites lists (the site's \"listes favoris\") (requires a connected account). Returns each list's id, name and products (id, name, quantity, price, unit, availability). At most 10 lists are expanded per call; any others come back in unexpanded with their id, name and product count only (truncated is true), and passing one of those ids as listId expands that list. Recurring-purchase shortcut: pass product ids to add_to_cart.",
+        "List the account's favorites lists (the site's \"listes favoris\") (requires a connected account). Returns each list's id, name and products (id, name, quantity, price, unit, availability). At most 5 lists are expanded per call, since each list costs a request to a rate-limited site; any others come back in unexpanded with their id, name and product count only (truncated is true), and passing one of those ids as listId expands that list. Recurring-purchase shortcut: pass product ids to add_to_cart.",
       annotations: READ_ONLY_REMOTE,
       inputSchema: z.object({
         listId: z
