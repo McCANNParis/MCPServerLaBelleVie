@@ -215,6 +215,7 @@ single-quote any value with `$`, a backtick, `\` or spaces, e.g. `LBV_PASSWORD='
 | `LBV_EMAIL`, `LBV_PASSWORD` | **Local only** (verify-auth + integration tests). The server never reads them — never set on Vercel. |
 | `LBV_CRED_KEY` | AES-256-GCM key encrypting connected users' credentials at rest (`openssl rand -hex 32`). Rotating it forces everyone to reconnect. |
 | `LBV_API_TOKEN` | Bearer token checked by the server; also given to the agent / CLI |
+| `CANARY_SECRET` | Optional: bearer token for `/api/canary` (16+ characters); the endpoint answers 404 without it |
 | `LBV_API_TOKENS` | Optional named tokens, `alice:token1,bob:token2`: each name is its own caller with its own connected account; remove an entry to revoke one token |
 | `DESCOPE_PROJECT_ID` | Descope project id — enables the OAuth path (not a secret) |
 | `LBV_ALLOWED_EMAIL` | **The OAuth security boundary**: only a token with this email claim is accepted (fail-closed) |
@@ -274,6 +275,11 @@ npm run capture-fixtures     # re-capture the orders/favorites responses into a 
   With the repo secrets `LBV_EMAIL` / `LBV_PASSWORD` it also runs the account cases (login, orders,
   favorites); without them, only the guest cases. Kept off the PR path so a flaky external API never
   blocks a merge.
+- **`.github/workflows/canary.yml`** (daily, and via *Run workflow*): calls `/api/canary` on the production
+  deployment, which runs five paced, guest-only reads of labellevie.com from Vercel's own IPs (login form CSRF
+  inputs, CSRF salts, search, category tree, delivery slots). A failure opens one issue labelled `canary`, or
+  comments on the open one. Needs repo secrets `CANARY_URL` (the deployment's base URL) and `CANARY_SECRET`
+  (16+ characters, also set on Vercel); without them it warns and passes.
 - **Dependabot** (`.github/dependabot.yml`, Mondays 06:00 Paris): every update PR, security ones
   included, is retargeted to `dev` and auto-merged there once CI is green and it has no conflicts
   (`dependabot-auto-merge.yml`; majors stay open). CodeRabbit skips these PRs; Socket Security checks them.

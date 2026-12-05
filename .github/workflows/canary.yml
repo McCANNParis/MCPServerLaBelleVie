@@ -1,0 +1,64 @@
+name: Site canary
+
+# Once a day, ask the production deployment to run its guest-only check of
+# labellevie.com (/api/canary). The requests then leave from Vercel's IPs,
+# which GitHub runners' often rate-limited IPs would not reflect. A failure
+# opens one issue labelled "canary", or comments on the one already open.
+# Needs repo secrets CANARY_URL (the deployment's base URL) and CANARY_SECRET
+# (also set on Vercel); without them the job warns and passes.
+on:
+  schedule:
+    - cron: '0 5 * * *' # 06:00 Paris in winter, 07:00 in summer
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: canary
+  cancel-in-progress: false
+
+jobs:
+  canary:
+    name: Check labellevie.com from the deployment
+    runs-on: ubuntu-latest
+    if: github.repository == 'McCANNParis/MCPServerLaBelleVie'
+    env:
+      CANARY_URL: ${{ secrets.CANARY_URL }}
+      CANARY_SECRET: ${{ secrets.CANARY_SECRET }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Call /api/canary
+        id: call
+        run: |
+          set -uo pipefail
+          if [ -z "$CANARY_URL" ] || [ -z "$CANARY_SECRET" ]; then
+            echo "::warning::CANARY_URL / CANARY_SECRET secrets are not set; skipping the canary."
+            echo "skipped=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          code=$(curl -sS -o report.json -w '%{http_code}' --max-time 90 \
+            -H "Authorization: Bearer $CANARY_SECRET" "${CANARY_URL%/}/api/canary") || code=000
+          echo "HTTP $code"
+          cat report.json 2>/dev/null || true
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          [ "$code" = "200" ]
+
+      - name: Open or update the canary issue
+        if: failure() && steps.call.outputs.skipped != 'true'
+        env:
+          CODE: ${{ steps.call.outputs.code }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          failed=$(jq -r '[.steps[]? | select(.ok == false) | "- **\(.step)**: \(.detail)"] | join("\n")' report.json 2>/dev/null || true)
+          body=$(printf 'The daily site check failed (HTTP %s).\n\n%s\n\nRun: %s' "$CODE" "${failed:-No report: the endpoint did not answer.}" "$RUN_URL")
+          gh api "repos/${GITHUB_REPOSITORY}/labels" -f name=canary -f color=d93f0b -f description="Daily site check" >/dev/null 2>&1 || true
+          issue=$(gh api "repos/${GITHUB_REPOSITORY}/issues?labels=canary&state=open&per_page=1" --jq '.[0].number // empty')
+          if [ -n "$issue" ]; then
+            gh api "repos/${GITHUB_REPOSITORY}/issues/${issue}/comments" -f body="$body" >/dev/null
+            echo "Commented on #${issue}"
+          else
+            gh api "repos/${GITHUB_REPOSITORY}/issues" -f title="Site canary failing" -f body="$body" -f 'labels[]=canary' --jq '"Opened #\(.number)"'
+          fi
