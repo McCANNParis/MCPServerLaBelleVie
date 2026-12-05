@@ -563,7 +563,19 @@ export class LbvClient {
     const removedFrom: FavoriteList[] = [];
     for (const list of targets) {
       if (!list.productIds.includes(id)) continue;
-      await this.http.sendJson('DELETE', buildFavoriteListProductPath(list.id, id));
+      try {
+        await this.http.sendJson('DELETE', buildFavoriteListProductPath(list.id, id));
+      } catch (err) {
+        // Out of time part-way: say which lists this call already changed, so
+        // a retry (which re-reads membership) is not guessed at.
+        if (err instanceof LbvTimeoutError && removedFrom.length > 0) {
+          const current = err.dispatched
+            ? `The removal from "${list.name}" (id ${list.id}) may or may not have gone through.`
+            : `"${list.name}" (id ${list.id}) was not attempted.`;
+          err.message += ` Already removed from: ${removedFrom.map((l) => `"${l.name}" (id ${l.id})`).join(', ')}. ${current}`;
+        }
+        throw err;
+      }
       removedFrom.push(list);
     }
     return { productId: id, removedFrom };

@@ -72,6 +72,32 @@ export const MAX_RETRY_DELAY_MS = 10_000;
 /** One upstream round trip is aborted after this long, so a hung request cannot outlive the route. */
 export const REQUEST_TIMEOUT_MS = 15_000;
 
+/**
+ * Total time one tool call may spend on La Belle Vie requests (pacing waits,
+ * retries and round trips together). Kept under the route's 60 s maxDuration,
+ * so a slow call ends with a tool error, and its cookie jar is still saved,
+ * instead of being killed by the platform.
+ */
+export const CALL_BUDGET_MS = 50_000;
+
+/**
+ * The most LBV_CALL_BUDGET_MS may be on Vercel: the route's 60 s cap minus
+ * time to return the error and save the cookie jar.
+ */
+export const MAX_CALL_BUDGET_MS = 55_000;
+
+/**
+ * Read LBV_CALL_BUDGET_MS (operators/tests), else CALL_BUDGET_MS. On Vercel it
+ * is capped at MAX_CALL_BUDGET_MS, so a typo cannot let the platform kill a
+ * call before its reply and jar save.
+ */
+export function callBudgetMs(): number {
+  const raw = process.env.LBV_CALL_BUDGET_MS;
+  const n = raw === undefined || raw === '' ? NaN : Number(raw);
+  const budget = Number.isFinite(n) && n > 0 ? n : CALL_BUDGET_MS;
+  return process.env.VERCEL ? Math.min(budget, MAX_CALL_BUDGET_MS) : budget;
+}
+
 /** How long a postal code's coverage info is reused before re-asking the site. */
 export const POSTAL_COVERAGE_TTL_SECONDS = 60 * 60; // 1 hour
 

@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import { LbvClient } from '../../src/lbv/client';
+import { LbvBudgetError } from '../../src/lbv/errors';
 import {
   buildCreateListPayload,
   buildFavoriteListPath,
@@ -136,5 +137,42 @@ describe('LbvClient.listFavorites', () => {
     vi.spyOn(client, 'getFavoriteListProducts').mockResolvedValue([]);
 
     expect(await client.listFavorites()).toMatchObject({ truncated: false, unexpanded: [] });
+  });
+});
+
+describe('LbvClient.removeFromFavorites out of time part-way', () => {
+  it('names the lists it already changed and the one whose outcome is unknown', async () => {
+    const client = new LbvClient();
+    const both = [
+      { id: '1', name: 'Courses', type: 'default', order: 0, productIds: ['9'] },
+      { id: '2', name: 'Apéro', type: 'default', order: 1, productIds: ['9'] },
+    ];
+    vi.spyOn(client, 'listFavoriteLists').mockResolvedValue(both);
+    const http = (client as unknown as { http: { sendJson: (...a: unknown[]) => Promise<unknown> } }).http;
+    vi.spyOn(http, 'sendJson')
+      .mockResolvedValueOnce({})
+      .mockRejectedValueOnce(new LbvBudgetError('/api/favorites/2/products/9', 50_000, true));
+
+    const err = await client.removeFromFavorites('9').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(LbvBudgetError);
+    expect((err as Error).message).toContain('Already removed from: "Courses" (id 1)');
+    expect((err as Error).message).toContain('"Apéro" (id 2) may or may not have gone through');
+  });
+});
+
+describe('LbvClient.removeFromFavorites before sending', () => {
+  it('says the next list was not attempted when the deadline came before sending', async () => {
+    const client = new LbvClient();
+    vi.spyOn(client, 'listFavoriteLists').mockResolvedValue([
+      { id: '1', name: 'Courses', type: 'default', order: 0, productIds: ['9'] },
+      { id: '2', name: 'Apéro', type: 'default', order: 1, productIds: ['9'] },
+    ]);
+    const http = (client as unknown as { http: { sendJson: (...a: unknown[]) => Promise<unknown> } }).http;
+    vi.spyOn(http, 'sendJson')
+      .mockResolvedValueOnce({})
+      .mockRejectedValueOnce(new LbvBudgetError('/api/favorites/2/products/9', 50_000, false));
+    const err = await client.removeFromFavorites('9').catch((e: unknown) => e);
+    expect((err as Error).message).toContain('Already removed from: "Courses" (id 1)');
+    expect((err as Error).message).toContain('"Apéro" (id 2) was not attempted');
   });
 });
