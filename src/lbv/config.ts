@@ -94,7 +94,8 @@ export const MAX_CALL_BUDGET_MS = 55_000;
 export function callBudgetMs(): number {
   const raw = process.env.LBV_CALL_BUDGET_MS;
   const n = raw === undefined || raw === '' ? NaN : Number(raw);
-  const budget = Number.isFinite(n) && n > 0 ? n : CALL_BUDGET_MS;
+  // Whole milliseconds: AbortSignal.timeout refuses a fractional delay.
+  const budget = Number.isFinite(n) && n >= 1 ? Math.floor(n) : CALL_BUDGET_MS;
   return process.env.VERCEL ? Math.min(budget, MAX_CALL_BUDGET_MS) : budget;
 }
 

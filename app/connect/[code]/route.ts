@@ -4,6 +4,7 @@ import { z } from 'zod';
 import {
   renderExpired,
   renderForm,
+  renderIpLimited,
   renderLocked,
   renderMisconfigured,
   renderSuccess,
@@ -38,8 +39,9 @@ export async function GET(_req: Request, { params }: RouteContext): Promise<Resp
 }
 
 /** Login attempts allowed from one IP address, across all links, per window. */
-export const IP_MAX_POSTS = 10;
-export const IP_WINDOW_SECONDS = 10 * 60;
+// Module-private: a route module exports only handlers and segment config.
+const IP_MAX_POSTS = 10;
+const IP_WINDOW_SECONDS = 10 * 60;
 
 /** The client IP as Vercel's proxy reports it; one shared bucket when unknown. */
 function clientIp(req: Request): string {
@@ -64,7 +66,8 @@ export async function POST(req: Request, { params }: RouteContext): Promise<Resp
   const { code } = await params;
   const record = await getLinkRecord(code);
   if (!record) return html(renderExpired(), 410);
-  if (await ipOverLimit(req)) return html(renderLocked(), 429);
+  // The limit is per IP, so a new link would not help: tell the user to wait.
+  if (await ipOverLimit(req)) return html(renderIpLimited(), 429);
 
   const form = await req.formData().catch(() => null);
   const parsed = FormSchema.safeParse({
@@ -97,6 +100,9 @@ export async function POST(req: Request, { params }: RouteContext): Promise<Resp
       if (!(await settleFailedAttempt(code, attempt))) return html(renderLocked(), 429);
       return html(renderForm({ error: 'Email ou mot de passe incorrect.' }), 401);
     }
+    // A failure that was not the password still used its reservation: when it
+    // was the last one, a retry would only be refused, so say so now.
+    if (!(await settleFailedAttempt(code, attempt))) return html(renderLocked(), 429);
     return html(
       renderForm({ error: 'La connexion à La Belle Vie a échoué. Réessayez dans un instant.' }),
       502,

@@ -201,8 +201,12 @@ export class UpstashSessionStore implements SessionStore {
 }
 
 /**
- * Process-shared JSON file. Next.js can load `/mcp` and `/connect` from
- * different module graphs, so an in-memory Map is invisible across routes.
+ * JSON file shared by the module graphs of one local server process. Next.js
+ * can load `/mcp` and `/connect` from different module graphs, so an in-memory
+ * Map is invisible across routes. Each operation reads, checks and writes
+ * synchronously, so it is atomic within that process. It is for local
+ * development only (refused on Vercel); use Redis when several processes
+ * share sessions.
  */
 export class FileSessionStore extends MapBackedStore {
   constructor(private readonly filePath: string) {
