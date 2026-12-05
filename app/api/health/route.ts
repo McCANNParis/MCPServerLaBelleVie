@@ -1,4 +1,4 @@
-import { hasOAuthConfig, verifyToken } from '../../../src/auth';
+import { hasOAuthConfig, namedTokenStatus, verifyToken } from '../../../src/auth';
 import { hasCredKey } from '../../../src/crypto';
 
 export const dynamic = 'force-dynamic';
@@ -29,6 +29,8 @@ export async function GET(req: Request): Promise<Response> {
     version: '0.2.0',
     config: {
       apiToken: Boolean(process.env.LBV_API_TOKEN),
+      namedTokens: namedTokenStatus().count,
+      ...(namedTokenStatus().error ? { namedTokensError: namedTokenStatus().error } : {}),
       oauth: hasOAuthConfig(),
       credKey,
       sessionStore,
