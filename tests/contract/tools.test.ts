@@ -269,6 +269,35 @@ describe('MCP tool contract', () => {
     expect(unfavorite?.inputSchema.required ?? []).not.toContain('listId');
   });
 
+  it('declares an output schema for every tool, so clients can read structuredContent', () => {
+    for (const t of tools) {
+      expect(t.outputSchema, t.name).toBeDefined();
+      expect(t.outputSchema?.type, t.name).toBe('object');
+    }
+    const checkout = tools.find((t) => t.name === 'prepare_checkout');
+    expect(checkout?.outputSchema?.properties).toHaveProperty('paymentExecuted');
+    const search = tools.find((t) => t.name === 'search_products');
+    expect(search?.outputSchema?.properties).toHaveProperty('products');
+  });
+
+  it('answers a gated tool with connected:false (not an output-validation error) when no account is linked', async () => {
+    setSessionStore(null);
+    try {
+      const res = await client.callTool({ name: 'list_favorites', arguments: {} });
+      expect(res.isError).toBeFalsy();
+      expect(res.structuredContent).toMatchObject({ connected: false });
+      expect(JSON.stringify(res.content)).not.toContain('validation');
+    } finally {
+      await saveConnection(STATIC_TOKEN_IDENTITY, {
+        lbvEmail: 'shopper@example.com',
+        creds: { iv: 'aa', tag: 'bb', ciphertext: 'cc' },
+        jar: { cookies: [] },
+        connectedAt: 1700000000000,
+        lastUsedAt: 1700000000000,
+      });
+    }
+  });
+
   it('list_recent_orders reports item counts and points at get_order_products', async () => {
     const res = await client.callTool({ name: 'list_recent_orders', arguments: {} });
     expect(res.isError).toBeFalsy();
