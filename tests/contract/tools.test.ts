@@ -3,6 +3,7 @@ import { InMemoryTransport, McpServer } from '@modelcontextprotocol/server';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { saveConnection } from '../../src/connections';
 import { STATIC_TOKEN_IDENTITY } from '../../src/identity';
+import { parsePromo } from '../../src/lbv/promo';
 import { setSessionStore } from '../../src/session';
 
 // A fake LbvClient with just the methods the exercised tools call. Defined via
@@ -138,7 +139,11 @@ vi.mock('../../src/runtime', () => ({
 }));
 
 // Imported after vi.mock so registerTools binds to the mocked runtime.
-const { registerTools } = await import('../../src/tools');
+const { registerTools, outputSchemas } = await import('../../src/tools');
+
+// The contract runs against the in-memory store, even when Redis env vars are set.
+const KV_VARS = ['KV_REST_API_URL', 'KV_REST_API_TOKEN', 'UPSTASH_REDIS_REST_URL', 'UPSTASH_REDIS_REST_TOKEN'];
+const savedKv = Object.fromEntries(KV_VARS.map((k) => [k, process.env[k]]));
 
 const EXPECTED_TOOLS = [
   'search_products',
@@ -180,6 +185,7 @@ describe('MCP tool contract', () => {
   let tools: Awaited<ReturnType<Client['listTools']>>['tools'];
 
   beforeAll(async () => {
+    for (const k of KV_VARS) delete process.env[k];
     // The `connect`-gated tools check for a stored connection before touching the
     // (mocked) client, so give the static-token identity one in the in-memory store.
     setSessionStore(null);
@@ -196,6 +202,10 @@ describe('MCP tool contract', () => {
 
   afterAll(() => {
     setSessionStore(null);
+    for (const k of KV_VARS) {
+      if (savedKv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedKv[k];
+    }
   });
 
   it('exposes exactly the expected tool set', () => {
@@ -278,6 +288,12 @@ describe('MCP tool contract', () => {
     expect(checkout?.outputSchema?.properties).toHaveProperty('paymentExecuted');
     const search = tools.find((t) => t.name === 'search_products');
     expect(search?.outputSchema?.properties).toHaveProperty('products');
+  });
+
+  it('accepts a valid promo whose answer has no message (message: null)', () => {
+    const promo = parsePromo('BIENVENUE', { valid: true, discount: 5 });
+    expect(promo.message).toBeNull();
+    expect(outputSchemas.verify_promo.safeParse(promo).success).toBe(true);
   });
 
   it('answers a gated tool with connected:false (not an output-validation error) when no account is linked', async () => {

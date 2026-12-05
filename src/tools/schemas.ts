@@ -14,7 +14,8 @@ function result<T extends z.ZodRawShape>(shape: T) {
     .partial()
     .extend({
       connected: z.boolean().optional().describe('false when the account must be connected first'),
-      message: z.string().optional().describe('What to do next when the tool could not run'),
+      // Nullable: some results (verify_promo) carry their own message, null when absent.
+      message: z.string().nullable().optional().describe('What to do next when the tool could not run'),
     });
 }
 

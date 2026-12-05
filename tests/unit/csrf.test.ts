@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   BUILT_IN_SALTS,
+  cachedBundleSalts,
   currentSalts,
   discoverSalts,
   findSalts,
@@ -151,6 +152,23 @@ describe('discovery review fixes, round 2', () => {
     const http = new LbvHttp({ fetchImpl, credentials: { email: 'a@b.fr', password: 'pw' } });
     await http.login();
     expect(calls).toEqual(['GET /', 'POST /connexion', 'POST /connexion']);
+  });
+
+  it('keeps the newer salts when an older, slower scan finishes last', async () => {
+    const OLDER = 'var APP={USER:{csrfnamesalt:"_OLDERnameSALT",csrfvaluesalt:"_OLDERvalueSALT"}};';
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    const t0 = 1_000_000_000_000;
+    // A canary scan starts first but its bundle read is slow...
+    const slow = readBundleSalts(PAGE, BASE + '/', async () => {
+      await gate;
+      return OLDER;
+    }, t0);
+    // ...a login discovery starts later and finishes first with the new pair.
+    await discoverSalts(PAGE, BASE + '/', async () => BUNDLE, t0 + 1000);
+    release();
+    await slow;
+    expect(cachedBundleSalts(t0 + 2000)).toMatchObject({ name: '_NEWnameSALT1' });
   });
 
   it('reads bundles without sending or storing session cookies', async () => {

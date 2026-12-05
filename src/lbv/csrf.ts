@@ -80,7 +80,7 @@ export async function discoverSalts(
   // Claim the slot first so concurrent logins do not fetch the bundles too.
   nextDiscoveryAt = now + FAILED_DISCOVERY_RETRY_MS;
   const { salts, failed } = await scanBundles(pageHtml, baseUrl, fetchText);
-  if (salts) discovered = { salts, at: now };
+  if (salts) remember(salts, now);
   if (salts || !failed) nextDiscoveryAt = now + SALT_CACHE_MS;
   return salts;
 }
@@ -96,8 +96,13 @@ export async function readBundleSalts(
   now = Date.now(),
 ): Promise<CsrfSalts | null> {
   const { salts } = await scanBundles(pageHtml, baseUrl, fetchText);
-  if (salts) discovered = { salts, at: now };
+  if (salts) remember(salts, now);
   return salts;
+}
+
+/** Cache salts found by a scan that started at `startedAt`, unless a later scan already stored some. */
+function remember(salts: CsrfSalts, startedAt: number): void {
+  if (!discovered || discovered.at <= startedAt) discovered = { salts, at: startedAt };
 }
 
 /** Salts from a recent bundle discovery, ignoring any salts inline in a page. */
