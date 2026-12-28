@@ -26,10 +26,10 @@
   },
   "dependencies": {
     "@descope/node-sdk": "^2.22.0",
-    "@modelcontextprotocol/client": "^2.5.0",
-    "@modelcontextprotocol/server": "^2.5.0",
+    "@modelcontextprotocol/client": "^2.6.0",
+    "@modelcontextprotocol/server": "^2.6.0",
     "@upstash/redis": "^1.41.1",
-    "mcp-handler": "^2.5.0",
+    "mcp-handler": "^2.6.0",
     "next": "^16.5.3",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
